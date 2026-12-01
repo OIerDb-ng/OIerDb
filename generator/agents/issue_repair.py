@@ -2,8 +2,10 @@ from collections.abc import Callable
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
 from io import StringIO
+from itertools import chain, count
 import json
 from pathlib import Path
+from string import ascii_uppercase
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal, TypedDict
 
@@ -105,7 +107,37 @@ def _oier_entries(groups, affected) -> list[ComparisonEntry]:
     return sorted(entries, key=lambda entry: (not entry["label"], entry["label"]))
 
 
-def _simulate_oier_groups(name: str, expected_groups: list[list[int]]) -> dict:
+def _try_single_record_split(records, current_sets, expectation, split_line):
+    if split_line is None:
+        expected_sets = set(expectation.sets)
+        candidates = {line for group in current_sets for line in group if group - {line} in expected_sets}
+        # 拆成两个单条记录时，仅凭分组无法判断哪条是报告指出的错挂记录。
+        if len(candidates) != 1:
+            return None
+        (split_line,) = candidates
+
+    identifiers = {row.phys_line: row.identifier for row in records}
+    destination = expectation.sets[expectation.index[split_line]] - {split_line}
+    if destination:
+        destination_ids = {identifiers[line] for line in destination}
+        if len(destination_ids) != 1:
+            return None
+        (identifier,) = destination_ids
+    else:
+        used = set(identifiers.values())
+        available = chain(ascii_uppercase, (f"A{number}" for number in count(1)))
+        identifier = next(value for value in available if value not in used)
+
+    before = identifiers[split_line]
+    if before == identifier:
+        return None
+    simulated = oier_check.apply_and_simulate(records, {split_line: identifier})
+    if expectation.all_ok(simulated):
+        return [(split_line, before, identifier)], simulated
+    return None
+
+
+def _simulate_oier_groups(name: str, expected_groups: list[list[int]], split_line: int | None = None) -> dict:
     school_check.load_table(DEFAULT_SCHOOL_FILE)
     records, malformed = oier_check.load_name(name, DEFAULT_RAW_FILE)
     lines = [line for group in expected_groups for line in group]
@@ -120,6 +152,9 @@ def _simulate_oier_groups(name: str, expected_groups: list[list[int]]) -> dict:
 
     expected_sets = [frozenset(group) for group in expected_groups]
     expectation = oier_check.Expectation(expected_sets, records)
+    if split_line is not None and split_line not in expectation.index:
+        raise ValueError("待拆记录的物理行必须属于该姓名")
+
     current_groups = oier_check.apply_and_simulate(records, {})
     result = {"current_groups": [[row.phys_line for row in group] for group in current_groups]}
     if expectation.all_ok(current_groups):
@@ -128,23 +163,27 @@ def _simulate_oier_groups(name: str, expected_groups: list[list[int]]) -> dict:
     current_sets = {frozenset(group) for group in result["current_groups"]}
     changed_groups = [group for group in expected_sets if group not in current_sets]
     changed_lines = set().union(*changed_groups)
-    stripped = {line: "" for line in changed_lines}
-    strip_groups = oier_check.apply_and_simulate(records, stripped)
-    if expectation.all_ok(strip_groups):
-        changes = [
-            (row.phys_line, row.identifier, "")
-            for row in records
-            if row.phys_line in changed_lines and row.identifier
-        ]
-        suggestion = stripped
-        notes = "去掉标识符后，自动合并得到期望分组"
+    single_record = _try_single_record_split(records, current_sets, expectation, split_line)
+    if single_record is not None:
+        changes, simulated = single_record
+        notes = "仅调整被拆出记录的标识符后，得到期望分组"
     else:
-        try:
-            changed = oier_check.Expectation(changed_groups, records)
-            changes, notes, suggestion = oier_check.suggest_identifiers(records, changed, strip_groups)
-        except SystemExit as error:
-            raise ValueError(str(error)) from None
-    simulated = oier_check.apply_and_simulate(records, suggestion)
+        stripped = {line: "" for line in changed_lines}
+        simulated = oier_check.apply_and_simulate(records, stripped)
+        if expectation.all_ok(simulated):
+            changes = [
+                (row.phys_line, row.identifier, "")
+                for row in records
+                if row.phys_line in changed_lines and row.identifier
+            ]
+            notes = "去掉标识符后，自动合并得到期望分组"
+        else:
+            try:
+                changed = oier_check.Expectation(changed_groups, records)
+                changes, notes, suggestion = oier_check.suggest_identifiers(records, changed, simulated)
+            except SystemExit as error:
+                raise ValueError(str(error)) from None
+            simulated = oier_check.apply_and_simulate(records, suggestion)
     verified = expectation.all_ok(simulated)
     if verified and changes:
         affected = changed_lines | {line for line, _, _ in changes}
@@ -162,10 +201,12 @@ async def simulate_oier_groups(
     ctx: RunContextWrapper[QueryContext],
     name: str,
     expected_groups: list[list[LineNumber]],
+    split_line: LineNumber | None = None,
 ) -> str:
-    """用生成器验证同一完整姓名的期望分组，按组传入全部物理行，返回通过模拟的标识符改动。"""
+    """验证同名记录的期望分组。拆出单条奖项时，split_line 填这条记录的物理行号，否则填 null。"""
     return _record_simulation(
-        ctx.context, "simulate_oier_groups", _simulate_oier_groups, name=name, expected_groups=expected_groups
+        ctx.context, "simulate_oier_groups", _simulate_oier_groups,
+        name=name, expected_groups=expected_groups, split_line=split_line,
     )
 
 
