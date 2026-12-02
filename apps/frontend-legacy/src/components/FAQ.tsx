@@ -27,7 +27,7 @@ const FAQ: React.FC = () => {
           </a>{' '}
           保持一致。但学校和人的合并、拼音生成等其他问题可以通过在 GitHub 上{' '}
           <a
-            href="https://github.com/OIerDb-ng/OIerDb-data-generator/issues/new/choose"
+            href="https://github.com/OIerDb-ng/OIerDb/issues/new/choose"
             target="_blank"
             rel="noreferrer noopener"
           >
