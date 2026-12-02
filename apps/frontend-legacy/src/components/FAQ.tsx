@@ -62,6 +62,9 @@ const FAQ: React.FC = () => {
           </a>{' '}
           <b>点亮 Star</b>，谢谢！
         </p>
+        <p>
+          请保存我们的网址 <a href="https://oier.baoshuo.dev">https://oier.baoshuo.dev</a> 以便再次访问。
+        </p>
       </Segment>
     </>
   );
