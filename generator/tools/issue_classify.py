@@ -4,7 +4,7 @@
 import argparse
 import base64
 from datetime import datetime, timedelta, timezone
-from html import escape, unescape
+from html import unescape
 from html.parser import HTMLParser
 import json
 import os
@@ -13,9 +13,10 @@ import re
 import sys
 from urllib.parse import urljoin, urlparse
 
-import requests
-from github import GithubException
+from github import Github, GithubException
 from github.Issue import Issue
+from github.Repository import Repository
+import requests
 
 GENERATOR_DIR = Path(__file__).resolve().parents[1]
 # generator/agents 使用命名空间包，避免遮蔽第三方 agents SDK。
@@ -24,13 +25,23 @@ from generator.agents.issue_classify import ClassificationResult  # noqa: E402
 from generator.agents.issue_queries import QueryContext  # noqa: E402
 from generator.agents.issue_repair import Comparison, ComparisonEntry, RepairSkill, SKILL_NAMES  # noqa: E402
 from generator.agents.issue_runner import (  # noqa: E402
-    IssueAgentError,
     IssueInput,
     log_progress,
     run_classification,
     run_repair,
 )
-from generator.tools.comment import github_client, upsert_bot_comment, upsert_comment  # noqa: E402
+from generator.tools.comment import github_client  # noqa: E402
+from generator.tools.issue_common import (  # noqa: E402
+    EXPECTED_WORKFLOW_ERRORS,
+    IssueToolError,
+    emit_report,
+    error_summary,
+    is_bot_actor,
+    require_github_token,
+    skip_issue_reason,
+    sync_issue_comment,
+    validate_repository,
+)
 
 SUBJECT_LABELS = {"oier": "选手信息错误", "school": "学校信息错误"}
 LABEL_COLORS = {"oier": "1d76db", "school": "0e8a16"}
@@ -39,8 +50,7 @@ MAX_IMAGES = 4
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 REPAIR_COMMENT_MARKER = "<!-- oierdb-repair-plan -->"
 NO_ISSUE_MESSAGE = "经初步自动化分析发现目前 issue 中提到的问题在检查时已不存在，请检查问题描述是否正确"
-MARKDOWN_ENTITIES = str.maketrans({char: f"&#{ord(char)};" for char in "\\`*_{}[]<>&@#~|!:.+-"})
-WORKFLOW_ERRORS = (IssueAgentError, GithubException, requests.RequestException, OSError, ValueError)
+MARKDOWN_ENTITIES = str.maketrans({char: f"&#{ord(char)};" for char in "\\`*_{}[]<>&~|!#"})
 
 
 def label_names(issue):
@@ -106,6 +116,15 @@ def image_mime(data):
     raise ValueError("图片格式不是 PNG、JPEG 或 WebP")
 
 
+def _parse_content_length(header_value: str | None) -> int | None:
+    if not header_value:
+        return None
+    try:
+        return int(header_value)
+    except ValueError:
+        return None
+
+
 def download_image(session, url):
     for attempt in range(4):
         if not allowed_image_url(url, redirect=attempt > 0):
@@ -116,7 +135,8 @@ def download_image(session, url):
                 continue
             if response.status_code != 200:
                 raise ValueError(f"图片下载 HTTP {response.status_code}")
-            if int(response.headers.get("Content-Length", "0")) > MAX_IMAGE_BYTES:
+            content_length = _parse_content_length(response.headers.get("Content-Length"))
+            if content_length is not None and content_length > MAX_IMAGE_BYTES:
                 raise ValueError("图片超过 5 MiB")
             data = bytearray()
             for chunk in response.iter_content(65536):
@@ -136,47 +156,33 @@ def collect_images(*bodies: str):
     images, warnings = [], []
     urls = list(dict.fromkeys(url for body in bodies for url in image_urls(body)))
     with requests.Session() as session:
-        # 附件下载不使用 .netrc 或代理配置。
         session.trust_env = False
         for index, url in enumerate(urls[:MAX_IMAGES], 1):
             try:
                 images.append(download_image(session, url))
-            except (requests.RequestException, ValueError):
-                warnings.append(f"第 {index} 张截图不可用。")
+            except ValueError as error:
+                warnings.append(f"第 {index} 张截图不可用（{error}）。")
+            except requests.RequestException as error:
+                warnings.append(f"第 {index} 张截图不可用（{type(error).__name__}）。")
     if len(urls) > MAX_IMAGES:
         warnings.append(f"截图共 {len(urls)} 张，仅读取前 {MAX_IMAGES} 张。")
     return images, warnings
 
 
-class GitHub:
-    def __init__(self, repository, token=""):
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
-            raise ValueError("请通过 --repository 或 GITHUB_REPOSITORY 指定 owner/repo")
-        self.client = github_client(token)
-        self.repository_name = repository
-        self.repository = self.client.get_repo(repository)
-
-    def get_issue(self, number: int) -> Issue:
-        return self.repository.get_issue(number)
-
-    def ensure_label(self, subject):
-        name = SUBJECT_LABELS[subject]
-        try:
-            self.repository.get_label(name)
-            return
-        except GithubException as error:
-            if error.status != 404:
-                raise
-        try:
-            self.repository.create_label(name, LABEL_COLORS[subject])
-        except GithubException as error:
-            if error.status != 422:
-                raise
-            # 并发创建同名标签时，确认标签已存在。
-            self.repository.get_label(name)
-
-    def close(self):
-        self.client.close()
+def ensure_label(repository: Repository, subject: str) -> None:
+    name = SUBJECT_LABELS[subject]
+    try:
+        repository.get_label(name)
+        return
+    except GithubException as error:
+        if error.status != 404:
+            raise
+    try:
+        repository.create_label(name, LABEL_COLORS[subject])
+    except GithubException as error:
+        if error.status != 422:
+            raise
+        repository.get_label(name)
 
 
 def _markdown_text(value: str) -> str:
@@ -196,8 +202,6 @@ def format_repair_comment(
 ) -> str | None:
     if not comparisons and not already_correct:
         return None
-    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
-        raise ValueError("缺少方案所基于的仓库提交")
     parts = [REPAIR_COMMENT_MARKER, "**预期处理前后对比**" if comparisons else NO_ISSUE_MESSAGE]
     for skill, comparison in comparisons:
         if len(comparisons) > 1:
@@ -209,20 +213,22 @@ def format_repair_comment(
         direction = "合并" if skill.startswith("merge-") else "拆分"
         parts.extend((current, _format_entries(before), f"应作如下{direction}：", _format_entries(after)))
     generated_at = datetime.now(timezone(timedelta(hours=8))).isoformat(sep=" ", timespec="seconds")
-    parts.extend((
-        "<hr />",
-        "<sub>此建议由 AI 生成，采纳前请检查准确性。</sub><br />"
-        f"<sub>基于 [`{commit[:7]}`](https://github.com/{repository}/tree/{commit}) 时的仓库生成。</sub><br />"
-        f"<sub>最后更新于：{generated_at}</sub>",
-    ))
+    footer_lines = ["<sub>此建议由 AI 生成，采纳前请检查准确性。</sub>"]
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit or ""):
+        footer_lines.append(
+            f"<sub>基于 [`{commit[:7]}`](https://github.com/{repository}/tree/{commit}) 时的仓库生成。</sub>"
+        )
+    footer_lines.append(f"<sub>最后更新于：{generated_at}</sub>")
+    parts.extend(("<hr />", "<br />".join(footer_lines)))
     body = "\n\n".join(parts)
     if len(body) > 60000:
-        raise ValueError("修复方案超出评论长度限制")
+        raise IssueToolError("修复方案超出评论长度限制")
     return body
 
 
 def plan_issue_repair(
-    client: GitHub,
+    client: Github,
+    repository_name: str,
     issue: Issue,
     api_key: str,
     agent_input: IssueInput,
@@ -236,31 +242,30 @@ def plan_issue_repair(
         source = context.data_sources.get("repository", {})
         commit = source.get("commit") or os.environ.get("GITHUB_SHA", "")
         body = format_repair_comment(
-            plan.comparisons, commit, client.repository_name,
+            plan.comparisons,
+            commit,
+            repository_name,
             already_correct=bool(plan.already_correct) and not plan.unplanned,
         )
         if body is None:
             result = {"status": "skipped", "summary": "没有可展示的处理前后对比。"}
         else:
             log_progress("写入修复方案评论")
-            if os.environ.get("OIERDB_BOT_TOKEN"):
-                result = upsert_bot_comment(client.repository_name, issue.number, body, REPAIR_COMMENT_MARKER)
-            else:
-                if os.environ.get("GITHUB_ACTIONS") == "true":
-                    author = "github-actions[bot]"
-                else:
-                    author = client.client.get_user().login
-                result = upsert_comment(issue, body, author, REPAIR_COMMENT_MARKER)
+            result = sync_issue_comment(client, repository_name, issue, body, REPAIR_COMMENT_MARKER)
         if plan.unplanned:
             result["unplanned"] = plan.unplanned
         if plan.already_correct:
             result["already_correct"] = plan.already_correct
-    except WORKFLOW_ERRORS as error:
+    except EXPECTED_WORKFLOW_ERRORS as error:
         result = {"status": "failed", "summary": error_summary(error)}
     return dict(result, warnings=context.warnings, data_sources=context.data_sources, queries=context.queries)
 
 
-def update_classification(client: GitHub, issue: Issue, classification: ClassificationResult) -> dict:
+def _has_human_rename(issue: Issue) -> bool:
+    return any(event.event == "renamed" and not is_bot_actor(event.actor) for event in issue.get_events())
+
+
+def update_classification(repository: Repository, issue: Issue, classification: ClassificationResult) -> dict:
     issue.update()
     data = issue.raw_data
     old_title = data["title"]
@@ -273,13 +278,13 @@ def update_classification(client: GitHub, issue: Issue, classification: Classifi
     changes = {}
     if labels != old_labels:
         for subject in classification.subjects:
-            client.ensure_label(subject)
+            ensure_label(repository, subject)
         changes["labels"] = labels
 
     title = classification.title or old_title
     if title != old_title:
-        if any(event.event == "renamed" for event in issue.get_events()):
-            log_progress("issue 标题已有修改记录，跳过改名")
+        if _has_human_rename(issue):
+            log_progress("issue 标题已有人工修改记录，跳过改名")
             title = old_title
         else:
             changes["title"] = title
@@ -299,24 +304,19 @@ def update_classification(client: GitHub, issue: Issue, classification: Classifi
     return dict(report, status="updated")
 
 
-def classify_issue(client: GitHub, number: int, api_key: str, *, plan_repair=False) -> dict:
-    issue = client.get_issue(number)
+def classify_issue(client: Github, repository_name: str, number: int, api_key: str, *, plan_repair=False) -> dict:
+    repository = client.get_repo(repository_name)
+    issue = repository.get_issue(number)
     data = issue.raw_data
     report = {
         "issue_number": number,
         "status": "skipped",
         "warnings": [],
     }
-    author = data.get("user") or {}
-    if (
-        data["state"] != "open"
-        or "pull_request" in data
-        or author.get("type") == "Bot"
-        or author.get("login", "").endswith("[bot]")
-    ):
-        return dict(report, summary="跳过已关闭的 issue、Pull Request 或机器人提交。")
+    if reason := skip_issue_reason(data):
+        return dict(report, summary=reason)
     if not api_key:
-        raise ValueError("缺少 OPENROUTER_API_KEY")
+        raise IssueToolError("缺少 OPENROUTER_API_KEY")
 
     body = data.get("body") or ""
     comments = [
@@ -339,29 +339,12 @@ def classify_issue(client: GitHub, number: int, api_key: str, *, plan_repair=Fal
         return report
 
     report["skills"] = classification.skills
-    report.update(update_classification(client, issue, classification))
+    report.update(update_classification(repository, issue, classification))
     if plan_repair and classification.skills:
         report["repair_plan"] = plan_issue_repair(
-            client, issue, api_key, agent_input, classification.skills, warnings=image_warnings,
+            client, repository_name, issue, api_key, agent_input, classification.skills, warnings=image_warnings
         )
     return report
-
-
-def emit_report(report):
-    rendered = json.dumps(report, ensure_ascii=False, indent=2)
-    print(rendered)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
-            output.write(f"## Issue classification\n\n<pre>{escape(rendered)}</pre>\n")
-
-
-def error_summary(error):
-    # 外部异常可能包含签名 URL 或响应正文。
-    if isinstance(error, (IssueAgentError, ValueError)):
-        return str(error)
-    if isinstance(error, GithubException):
-        return f"GitHub HTTP {error.status}"
-    return type(error).__name__
 
 
 def main():
@@ -370,38 +353,37 @@ def main():
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", "OIerDb-ng/OIerDb"))
     parser.add_argument("--plan-repair", action="store_true", help="分类后为匹配的修复技能生成方案")
     args = parser.parse_args()
-    client = None
     try:
         event = {}
-        if os.environ.get("GITHUB_EVENT_PATH"):
-            event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        if event_path := os.environ.get("GITHUB_EVENT_PATH"):
+            event = json.loads(Path(event_path).read_text(encoding="utf-8"))
         event_name = os.environ.get("GITHUB_EVENT_NAME")
         expected_action = {"issues": "opened", "issue_comment": "created"}.get(event_name)
         if expected_action and event.get("action") != expected_action:
-            emit_report({"status": "skipped", "summary": f"仅处理 {event_name}.{expected_action} 事件。"})
+            emit_report(
+                {"status": "skipped", "summary": f"仅处理 {event_name}.{expected_action} 事件。"},
+                heading="Issue classification",
+            )
             return 0
         number = args.issue_number if args.issue_number is not None else event.get("issue", {}).get("number")
-        if type(number) is not int or number < 1:
-            raise ValueError("issue_number 必须为正整数")
-        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", "")
-        if not token:
-            raise ValueError("写回需要 GITHUB_TOKEN 或 GH_TOKEN")
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise IssueToolError("issue_number 必须为正整数")
+        repository_name = validate_repository(args.repository)
+        token = require_github_token()
         log_progress(f"开始处理 issue #{number}")
-        client = GitHub(args.repository, token)
-        report = classify_issue(
-            client,
-            number,
-            os.environ.get("OPENROUTER_API_KEY", ""),
-            plan_repair=args.plan_repair,
-        )
-        emit_report(report)
+        with github_client(token) as client:
+            report = classify_issue(
+                client,
+                repository_name,
+                number,
+                os.environ.get("OPENROUTER_API_KEY", ""),
+                plan_repair=args.plan_repair,
+            )
+        emit_report(report, heading="Issue classification")
         return int(report.get("repair_plan", {}).get("status") == "failed")
-    except WORKFLOW_ERRORS as error:
-        emit_report({"status": "failed", "summary": error_summary(error)})
+    except EXPECTED_WORKFLOW_ERRORS as error:
+        emit_report({"status": "failed", "summary": error_summary(error)}, heading="Issue classification")
         return 1
-    finally:
-        if client is not None:
-            client.close()
 
 
 if __name__ == "__main__":

@@ -2,25 +2,23 @@
 """查询和校验学校数据。"""
 
 import argparse
+from dataclasses import dataclass
 import json
 import sys
 from collections import Counter, defaultdict
-from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from loader import DEFAULT_RAW_FILE, DEFAULT_SCHOOL_FILE, iter_data_lines, load_schools, parse_raw_line  # noqa: E402
+from loader import DEFAULT_RAW_FILE, DEFAULT_SCHOOL_FILE, iter_data_lines, parse_raw_line, reload_schools  # noqa: E402
 from oier import OIer  # noqa: E402
 from school import School  # noqa: E402
 from query import lookup_schools  # noqa: E402
 
 
-def load_table(path):
-    School.clear()
-    with redirect_stdout(sys.stderr):
-        return load_schools(path)
+def load_table(path=DEFAULT_SCHOOL_FILE):
+    return reload_schools(path)
 
 
 def table_errors(rows):
@@ -132,18 +130,33 @@ def collect_groups(names, raw_file):
     return groups
 
 
-def simulate(candidate_file, raw_file, school_file):
+@dataclass
+class SchoolSimulation:
+    changed_rows: int
+    before_count: int
+    after_count: int
+    transitions: Counter
+    affected_names: set[str]
+    examples: list[tuple[int, int, int, str]]
+    group_changes: list[tuple[str, set[frozenset[int]], set[frozenset[int]]]]
+    source_errors: list[str]
+
+
+def simulate_school_table(
+    candidate_lines, *, raw_file=DEFAULT_RAW_FILE, school_file=DEFAULT_SCHOOL_FILE, label="<candidate>"
+) -> SchoolSimulation:
     before = load_table(school_file)
-    for error in table_errors(before):
-        print(f"原学校表问题：{error}", file=sys.stderr)
+    source_errors = table_errors(before)
     original = {}
     for _, _, parsed in parsed_records(raw_file):
         original[(parsed.province, parsed.school_name)] = signature(parsed.school)
 
-    after = load_table(candidate_file)
+    after = reload_schools(lines=candidate_lines, label=label)
     errors = table_errors(after) + layout_errors(before, after)
     if errors:
+        load_table(school_file)
         raise ValueError("候选学校表校验失败：" + "；".join(errors))
+
     transitions = Counter()
     affected_names = set()
     examples = []
@@ -158,26 +171,61 @@ def simulate(candidate_file, raw_file, school_file):
             examples.append((phys, previous[0], current[0], text))
 
     changed_rows = sum(old[2] != new[2] for old, new in zip(before, after)) + abs(len(after) - len(before))
-    affected_records = transitions.total()
-    print(f"候选表：修改 {changed_rows} 个有效行，条目数 {len(before)} → {len(after)}（含占位）")
-    print(f"学校归属或属性变化：{affected_records} 条记录，涉及 {len(affected_names)} 个姓名")
-    for (previous, current), count in sorted(transitions.items()):
-        print(f"  {previous[0]} {previous[1]} ({previous[2]}/{previous[3]}) → "
-              f"{current[0]} {current[1]} ({current[2]}/{current[3]}): {count} 条")
-    for phys, previous, current, text in examples:
-        print(f"  [物理行 {phys}] 学校 ID {previous} → {current}: {text}")
-    if affected_records > len(examples):
-        print(f"  仅显示前 {len(examples)} 条记录")
-    if not affected_names:
-        return 0
+    group_changes = []
+    if affected_names:
+        after_groups = collect_groups(affected_names, raw_file)
+        load_table(school_file)
+        before_groups = collect_groups(affected_names, raw_file)
+        group_changes = [
+            (name, before_groups[name], after_groups[name])
+            for name in sorted(affected_names)
+            if before_groups[name] != after_groups[name]
+        ]
+    else:
+        load_table(school_file)
 
-    after_groups = collect_groups(affected_names, raw_file)
-    load_table(school_file)
-    before_groups = collect_groups(affected_names, raw_file)
-    changed_names = [name for name in sorted(affected_names) if before_groups[name] != after_groups[name]]
-    print(f"选手分组变化：{len(changed_names)} 个姓名")
-    for name in changed_names:
-        print(f"  {name}：{format_groups(before_groups[name])} → {format_groups(after_groups[name])}")
+    return SchoolSimulation(
+        changed_rows=changed_rows,
+        before_count=len(before),
+        after_count=len(after),
+        transitions=transitions,
+        affected_names=affected_names,
+        examples=examples,
+        group_changes=group_changes,
+        source_errors=source_errors,
+    )
+
+
+def format_simulation(sim: SchoolSimulation) -> str:
+    affected_records = sim.transitions.total()
+    lines = [
+        f"候选表：修改 {sim.changed_rows} 个有效行，条目数 {sim.before_count} → {sim.after_count}（含占位）",
+        f"学校归属或属性变化：{affected_records} 条记录，涉及 {len(sim.affected_names)} 个姓名",
+    ]
+    for (previous, current), count in sorted(sim.transitions.items()):
+        lines.append(
+            f"  {previous[0]} {previous[1]} ({previous[2]}/{previous[3]}) → "
+            f"{current[0]} {current[1]} ({current[2]}/{current[3]}): {count} 条"
+        )
+    for phys, previous, current, text in sim.examples:
+        lines.append(f"  [物理行 {phys}] 学校 ID {previous} → {current}: {text}")
+    if affected_records > len(sim.examples):
+        lines.append(f"  仅显示前 {len(sim.examples)} 条记录")
+    if sim.affected_names:
+        lines.append(f"选手分组变化：{len(sim.group_changes)} 个姓名")
+        for name, before_groups, after_groups in sim.group_changes:
+            lines.append(f"  {name}：{format_groups(before_groups)} → {format_groups(after_groups)}")
+    return "\n".join(lines)
+
+
+def simulate(candidate_file, raw_file, school_file):
+    candidate_lines = Path(candidate_file).read_text(encoding="utf-8").splitlines(keepends=True)
+    sim = simulate_school_table(
+        candidate_lines, raw_file=raw_file, school_file=school_file, label=str(candidate_file)
+    )
+    for error in sim.source_errors:
+        print(f"原学校表问题：{error}", file=sys.stderr)
+    print(format_simulation(sim))
     return 0
 
 

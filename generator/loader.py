@@ -1,4 +1,6 @@
+from contextlib import redirect_stdout
 from dataclasses import dataclass
+import sys
 
 import util
 from contest import Contest
@@ -11,14 +13,18 @@ DEFAULT_SCHOOL_FILE = util.DATA_DIR / "school.txt"
 
 def iter_data_lines(path):
     """返回（物理行号、有效行号、内容），行号从 1 开始。"""
-    valid_line = 0
     with open(path, encoding="utf-8") as source:
-        for phys_line, line in enumerate(source, 1):
-            text = line.strip()
-            if not text or text.startswith("#"):
-                continue
-            valid_line += 1
-            yield phys_line, valid_line, text
+        yield from iter_text_lines(source)
+
+
+def iter_text_lines(lines):
+    valid_line = 0
+    for phys_line, line in enumerate(lines, 1):
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        valid_line += 1
+        yield phys_line, valid_line, text
 
 
 def parse_school_line(line):
@@ -35,15 +41,28 @@ def parse_school_line(line):
     return School.create(name, province, city, aliases)
 
 
-def load_schools(path=DEFAULT_SCHOOL_FILE):
-    """调用前须清空学校注册表。"""
+def load_schools_from_lines(lines, *, label="<memory>"):
     rows = []
-    for phys, valid, text in iter_data_lines(path):
+    for phys, valid, text in iter_text_lines(lines):
         try:
             rows.append((phys, valid, text, parse_school_line(text)))
         except ValueError as error:
-            raise type(error)(f"{path}:{phys}: {error}") from error
+            raise type(error)(f"{label}:{phys}: {error}") from error
     return rows
+
+
+def load_schools(path=DEFAULT_SCHOOL_FILE):
+    """调用前须清空学校注册表。"""
+    with open(path, encoding="utf-8") as source:
+        return load_schools_from_lines(source, label=str(path))
+
+
+def reload_schools(path=DEFAULT_SCHOOL_FILE, *, lines=None, label=None):
+    School.clear()
+    with redirect_stdout(sys.stderr):
+        if lines is not None:
+            return load_schools_from_lines(lines, label=label or "<memory>")
+        return load_schools(path)
 
 
 @dataclass

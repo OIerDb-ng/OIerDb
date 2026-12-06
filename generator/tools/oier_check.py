@@ -29,15 +29,18 @@ simulate 选项:
 """
 
 import argparse
+from dataclasses import dataclass
 import json
 import sys
 from datetime import date
+from itertools import chain, count
 from pathlib import Path
+from string import ascii_uppercase
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from oier import OIer  # noqa: E402
-from loader import DEFAULT_RAW_FILE, DEFAULT_SCHOOL_FILE, iter_data_lines, load_schools, parse_raw_line  # noqa: E402
+from loader import DEFAULT_RAW_FILE, DEFAULT_SCHOOL_FILE, iter_data_lines, parse_raw_line, reload_schools  # noqa: E402
 from query import lookup_oiers  # noqa: E402
 
 
@@ -49,6 +52,7 @@ class LineRecord:
         self.valid_line = valid_line
         self.raw = line
         parsed = parse_raw_line(line)
+        self.parsed = parsed
         self.contest = parsed.contest
         self.school = parsed.school
         self.score = parsed.score
@@ -169,16 +173,16 @@ def parse_expect(spec, records):
             try:
                 ln = int(token)
             except ValueError:
-                raise SystemExit(f"--expect 中的行号不是整数：'{token}'")
+                raise ValueError(f"--expect 中的行号不是整数：'{token}'") from None
             if ln not in phys_lines:
-                raise SystemExit(
+                raise ValueError(
                     f"--expect 中的行 {ln} 不属于该姓名（可用物理行号：{sorted(phys_lines)}）"
                 )
             lines.append(ln)
         if lines:
             sets.append(frozenset(lines))
     if not sets:
-        raise SystemExit("--expect 至少需要一个分组")
+        raise ValueError("--expect 至少需要一个分组")
     return sets
 
 
@@ -192,14 +196,14 @@ def parse_assign(spec, records):
         if not token:
             continue
         if "=" not in token:
-            raise SystemExit(f"--assign 的每段应为 行号=标识符：'{token}'")
+            raise ValueError(f"--assign 的每段应为 行号=标识符：'{token}'")
         ln_s, identifier = token.split("=", 1)
         try:
             ln = int(ln_s)
         except ValueError:
-            raise SystemExit(f"--assign 中的行号不是整数：'{ln_s}'")
+            raise ValueError(f"--assign 中的行号不是整数：'{ln_s}'") from None
         if ln not in phys_lines:
-            raise SystemExit(
+            raise ValueError(
                 f"--assign 中的行 {ln} 不属于该姓名（可用物理行号：{sorted(phys_lines)}）"
             )
         overrides[ln] = identifier
@@ -355,7 +359,7 @@ def suggest_identifiers(records, exp, strip_groups):
             continue
         identifier = next((c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if c not in used), None)
         if identifier is None:
-            raise SystemExit("需要分配的标识符超过 26 个，请用 --assign 手工指定")
+            raise ValueError("需要分配的标识符超过 26 个，请用 --assign 手工指定")
         final_id[i] = identifier
         used.add(identifier)
 
@@ -390,6 +394,97 @@ def apply_and_simulate(records, suggestion):
     for lr in lrs:
         lr.identifier = suggestion.get(lr.phys_line, lr.identifier)
     return simulate_groups(lrs)
+
+
+@dataclass
+class OierGroupPlan:
+    current_groups: list[list[LineRecord]]
+    simulated_groups: list[list[LineRecord]]
+    verified: bool
+    already_correct: bool
+    changes: list[tuple[int, str, str]]
+    notes: str
+    changed_lines: set[int]
+
+
+def _try_single_record_split(records, current_sets, expectation, split_line):
+    if split_line is None:
+        expected_sets = set(expectation.sets)
+        candidates = {line for group in current_sets for line in group if group - {line} in expected_sets}
+        # 拆成两个单条记录时，仅凭分组无法判断哪条是报告指出的错挂记录。
+        if len(candidates) != 1:
+            return None
+        (split_line,) = candidates
+
+    identifiers = {row.phys_line: row.identifier for row in records}
+    destination = expectation.sets[expectation.index[split_line]] - {split_line}
+    if destination:
+        destination_ids = {identifiers[line] for line in destination}
+        if len(destination_ids) != 1:
+            return None
+        (identifier,) = destination_ids
+    else:
+        used = set(identifiers.values())
+        available = chain(ascii_uppercase, (f"A{number}" for number in count(1)))
+        identifier = next(value for value in available if value not in used)
+
+    before = identifiers[split_line]
+    if before == identifier:
+        return None
+    simulated = apply_and_simulate(records, {split_line: identifier})
+    if expectation.all_ok(simulated):
+        return [(split_line, before, identifier)], simulated
+    return None
+
+
+def plan_oier_groups(records, expected_sets, *, split_line=None) -> OierGroupPlan:
+    expectation = Expectation(expected_sets, records)
+    if split_line is not None and split_line not in expectation.index:
+        raise ValueError("待拆记录的物理行必须属于该姓名")
+
+    current_groups = apply_and_simulate(records, {})
+    if expectation.all_ok(current_groups):
+        return OierGroupPlan(
+            current_groups=current_groups,
+            simulated_groups=current_groups,
+            verified=True,
+            already_correct=True,
+            changes=[],
+            notes="当前分组已符合期望",
+            changed_lines=set(),
+        )
+
+    current_sets = {frozenset(row.phys_line for row in group) for group in current_groups}
+    changed_groups = [group for group in expected_sets if group not in current_sets]
+    changed_lines = set().union(*changed_groups)
+    single_record = _try_single_record_split(records, current_sets, expectation, split_line)
+    if single_record is not None:
+        changes, simulated = single_record
+        notes = "仅调整被拆出记录的标识符后，得到期望分组"
+    else:
+        stripped = {line: "" for line in changed_lines}
+        simulated = apply_and_simulate(records, stripped)
+        if expectation.all_ok(simulated):
+            changes = [
+                (row.phys_line, row.identifier, "")
+                for row in records
+                if row.phys_line in changed_lines and row.identifier
+            ]
+            notes = "去掉标识符后，自动合并得到期望分组"
+        else:
+            changed = Expectation(changed_groups, records)
+            changes, notes, suggestion = suggest_identifiers(records, changed, simulated)
+            simulated = apply_and_simulate(records, suggestion)
+    verified = expectation.all_ok(simulated)
+    return OierGroupPlan(
+        current_groups=current_groups,
+        simulated_groups=simulated,
+        verified=verified,
+        already_correct=False,
+        changes=changes if verified else [],
+        notes=notes,
+        changed_lines=changed_lines,
+    )
 
 
 def cmd_lines(name, raw_file):
@@ -516,7 +611,7 @@ def main():
                     print(f"无法确认 UID {args.uid}：{result['requests'][0]['status']}")
             return 0 if result["matches"] else 1
 
-        load_schools(args.school_file)
+        reload_schools(args.school_file)
         if args.command == "lines":
             return cmd_lines(args.name, args.raw_file)
         return cmd_simulate(args.name, args.strip, args.assign, args.expect, args.raw_file)

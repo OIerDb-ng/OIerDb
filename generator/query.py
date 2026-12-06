@@ -1,14 +1,12 @@
 from collections import Counter, defaultdict
-from contextlib import redirect_stdout
+from functools import lru_cache
 import hashlib
 from pathlib import Path
 import subprocess
-import sys
 from types import SimpleNamespace
 
-from loader import DEFAULT_RAW_FILE, DEFAULT_SCHOOL_FILE, iter_data_lines, load_schools, parse_raw_line
+from loader import DEFAULT_RAW_FILE, DEFAULT_SCHOOL_FILE, iter_data_lines, parse_raw_line, reload_schools
 from oier import OIer
-from school import School
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 
@@ -26,7 +24,8 @@ def _git(*args):
         return None
 
 
-def _source(raw_file, school_file):
+@lru_cache(maxsize=8)
+def _cached_source(raw_path: str, raw_sig: tuple[int, int], school_path: str, school_sig: tuple[int, int]):
     commit = _git("rev-parse", "HEAD") if (REPO_DIR / ".git").exists() else None
     status = (
         _git("status", "--porcelain", "--untracked-files=normal", "--", "data", "generator") if commit else None
@@ -36,17 +35,22 @@ def _source(raw_file, school_file):
         "commit": commit,
         "working_tree_dirty": bool(status) if status is not None else None,
         "sha256": {
-            "raw": hashlib.sha256(Path(raw_file).read_bytes()).hexdigest(),
-            "school": hashlib.sha256(Path(school_file).read_bytes()).hexdigest(),
+            "raw": hashlib.sha256(Path(raw_path).read_bytes()).hexdigest(),
+            "school": hashlib.sha256(Path(school_path).read_bytes()).hexdigest(),
         },
     }
 
 
-def _table(school_file):
-    School.clear()
-    # School.create 的重复名称提示不能混入机器可读的 stdout。
-    with redirect_stdout(sys.stderr):
-        return load_schools(school_file)
+def _source(raw_file, school_file):
+    raw_path, school_path = Path(raw_file).resolve(), Path(school_file).resolve()
+    raw_stat, school_stat = raw_path.stat(), school_path.stat()
+    info = _cached_source(
+        str(raw_path),
+        (raw_stat.st_size, raw_stat.st_mtime_ns),
+        str(school_path),
+        (school_stat.st_size, school_stat.st_mtime_ns),
+    )
+    return {**info, "sha256": dict(info["sha256"])}
 
 
 def _records(raw_file):
@@ -95,9 +99,9 @@ def _record_info(physical, valid, parsed, fallback):
 def lookup_oiers(uids=(), names=(), *, raw_file=DEFAULT_RAW_FILE, school_file=DEFAULT_SCHOOL_FILE, limit=100):
     """按 UID 或完整姓名查询，保留全部同名分组。"""
     uids, names = list(dict.fromkeys(uids)), list(dict.fromkeys(names))
-    if any(type(uid) is not int or uid < 1 for uid in uids) or limit < 0:
+    if any(isinstance(uid, bool) or not isinstance(uid, int) or uid < 1 for uid in uids) or limit < 0:
         raise ValueError("UID 必须为正整数，limit 必须非负")
-    _table(school_file)
+    reload_schools(school_file)
     source = _source(raw_file, school_file)
     target_names = set(names)
     requested_uids = set(uids)
@@ -166,9 +170,9 @@ def lookup_schools(
 ):
     """按学校 ID、正式名或别名精确查询。"""
     ids, names = list(dict.fromkeys(ids)), list(dict.fromkeys(names))
-    if any(type(sid) is not int or sid < 0 for sid in ids) or limit < 0:
+    if any(isinstance(sid, bool) or not isinstance(sid, int) or sid < 0 for sid in ids) or limit < 0:
         raise ValueError("学校 ID 和 limit 必须为非负整数")
-    rows = _table(school_file)
+    rows = reload_schools(school_file)
     source = _source(raw_file, school_file)
     profiles = {}
     for physical, valid, _, school in rows:
@@ -236,7 +240,7 @@ def search_schools(
     """按校名或别名片段搜索。"""
     if not keyword.strip() or not 1 <= limit <= 100:
         raise ValueError("请输入学校名称片段，limit 必须在 1 到 100 之间")
-    rows = _table(school_file)
+    rows = reload_schools(school_file)
     matches = [
         {
             "id": school.id,

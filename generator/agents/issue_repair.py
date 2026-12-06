@@ -1,18 +1,13 @@
 from collections.abc import Callable
-from contextlib import redirect_stdout
 from dataclasses import dataclass, field
-from io import StringIO
-from itertools import chain, count
 import json
 from pathlib import Path
-from string import ascii_uppercase
-from tempfile import TemporaryDirectory
 from typing import Annotated, Literal, TypedDict
 
 from agents import RunContextWrapper, function_tool
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from generator.agents.issue_queries import ISSUE_QUERY_TOOLS, QueryContext
+from generator.agents.issue_queries import ISSUE_QUERY_TOOLS, QueryContext, SimulationRecord
 from generator.tools import oier_check, school_check
 from loader import DEFAULT_RAW_FILE, DEFAULT_SCHOOL_FILE, iter_data_lines
 
@@ -70,16 +65,24 @@ class ResolvedRepair:
 
 
 def _record_simulation(context: QueryContext, tool: str, simulate: Callable[..., dict], **arguments) -> str:
-    trace, result = context.query(tool, simulate, **arguments)
+    result = context.run_tool(tool, simulate, **arguments)
     comparison = result.pop("comparison", None)
     if result.get("verified") and comparison:
-        trace["verified_changes"] = result["changes"]
-        trace["comparison"] = comparison
-        result["simulation_id"] = len(context.queries)
+        simulation_id = context.register_simulation(
+            SimulationRecord(
+                tool=tool,
+                verified_changes=list(result["changes"]),
+                comparison=comparison,
+                already_correct=False,
+            )
+        )
+        result["simulation_id"] = simulation_id
         result["directions"] = comparison["directions"]
     elif result.get("already_correct"):
-        trace["already_correct"] = True
-        result["simulation_id"] = len(context.queries)
+        simulation_id = context.register_simulation(
+            SimulationRecord(tool=tool, already_correct=True)
+        )
+        result["simulation_id"] = simulation_id
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -92,10 +95,10 @@ def _operation_directions(before, after):
     return directions
 
 
-def _award_text(row):
-    contest, award, _, grade, school, _, province, _, _ = row.raw.split(",")
-    details = " · ".join(value for value in (province, school, grade) if value)
-    return f"{contest} {award}（{details}）" if details else f"{contest} {award}"
+def _award_text(row: oier_check.LineRecord) -> str:
+    parsed = row.parsed
+    details = " · ".join(value for value in (parsed.province, parsed.school_name, parsed.grade_name) if value)
+    return f"{parsed.contest.name} {parsed.level}（{details}）" if details else f"{parsed.contest.name} {parsed.level}"
 
 
 def _oier_entries(groups, affected) -> list[ComparisonEntry]:
@@ -105,36 +108,6 @@ def _oier_entries(groups, affected) -> list[ComparisonEntry]:
         if any(row.phys_line in affected for row in group)
     ]
     return sorted(entries, key=lambda entry: (not entry["label"], entry["label"]))
-
-
-def _try_single_record_split(records, current_sets, expectation, split_line):
-    if split_line is None:
-        expected_sets = set(expectation.sets)
-        candidates = {line for group in current_sets for line in group if group - {line} in expected_sets}
-        # 拆成两个单条记录时，仅凭分组无法判断哪条是报告指出的错挂记录。
-        if len(candidates) != 1:
-            return None
-        (split_line,) = candidates
-
-    identifiers = {row.phys_line: row.identifier for row in records}
-    destination = expectation.sets[expectation.index[split_line]] - {split_line}
-    if destination:
-        destination_ids = {identifiers[line] for line in destination}
-        if len(destination_ids) != 1:
-            return None
-        (identifier,) = destination_ids
-    else:
-        used = set(identifiers.values())
-        available = chain(ascii_uppercase, (f"A{number}" for number in count(1)))
-        identifier = next(value for value in available if value not in used)
-
-    before = identifiers[split_line]
-    if before == identifier:
-        return None
-    simulated = oier_check.apply_and_simulate(records, {split_line: identifier})
-    if expectation.all_ok(simulated):
-        return [(split_line, before, identifier)], simulated
-    return None
 
 
 def _simulate_oier_groups(name: str, expected_groups: list[list[int]], split_line: int | None = None) -> dict:
@@ -151,53 +124,30 @@ def _simulate_oier_groups(name: str, expected_groups: list[list[int]], split_lin
         raise ValueError("期望分组必须恰好包含该姓名的全部物理行，每行只出现一次")
 
     expected_sets = [frozenset(group) for group in expected_groups]
-    expectation = oier_check.Expectation(expected_sets, records)
-    if split_line is not None and split_line not in expectation.index:
-        raise ValueError("待拆记录的物理行必须属于该姓名")
-
-    current_groups = oier_check.apply_and_simulate(records, {})
-    result = {"current_groups": [[row.phys_line for row in group] for group in current_groups]}
-    if expectation.all_ok(current_groups):
-        return dict(result, verified=True, already_correct=True, changes=[], notes="当前分组已符合期望")
-
-    current_sets = {frozenset(group) for group in result["current_groups"]}
-    changed_groups = [group for group in expected_sets if group not in current_sets]
-    changed_lines = set().union(*changed_groups)
-    single_record = _try_single_record_split(records, current_sets, expectation, split_line)
-    if single_record is not None:
-        changes, simulated = single_record
-        notes = "仅调整被拆出记录的标识符后，得到期望分组"
-    else:
-        stripped = {line: "" for line in changed_lines}
-        simulated = oier_check.apply_and_simulate(records, stripped)
-        if expectation.all_ok(simulated):
-            changes = [
-                (row.phys_line, row.identifier, "")
-                for row in records
-                if row.phys_line in changed_lines and row.identifier
-            ]
-            notes = "去掉标识符后，自动合并得到期望分组"
-        else:
-            try:
-                changed = oier_check.Expectation(changed_groups, records)
-                changes, notes, suggestion = oier_check.suggest_identifiers(records, changed, simulated)
-            except SystemExit as error:
-                raise ValueError(str(error)) from None
-            simulated = oier_check.apply_and_simulate(records, suggestion)
-    verified = expectation.all_ok(simulated)
-    if verified and changes:
-        affected = changed_lines | {line for line, _, _ in changes}
+    plan = oier_check.plan_oier_groups(records, expected_sets, split_line=split_line)
+    result = {
+        "current_groups": [[row.phys_line for row in group] for group in plan.current_groups],
+        "verified": plan.verified,
+        "changes": plan.changes,
+        "notes": plan.notes,
+    }
+    if plan.already_correct:
+        result["already_correct"] = True
+        return result
+    if plan.verified and plan.changes:
+        current_sets = {frozenset(group) for group in result["current_groups"]}
+        affected = plan.changed_lines | {line for line, _, _ in plan.changes}
         result["comparison"] = {
             "target": name,
-            "before": _oier_entries(current_groups, affected),
-            "after": _oier_entries(simulated, affected),
+            "before": _oier_entries(plan.current_groups, affected),
+            "after": _oier_entries(plan.simulated_groups, affected),
             "directions": _operation_directions(current_sets, expected_sets),
         }
-    return dict(result, verified=verified, changes=changes if verified else [], notes=notes)
+    return result
 
 
 @function_tool
-async def simulate_oier_groups(
+def simulate_oier_groups(
     ctx: RunContextWrapper[QueryContext],
     name: str,
     expected_groups: list[list[LineNumber]],
@@ -205,18 +155,26 @@ async def simulate_oier_groups(
 ) -> str:
     """验证同名记录的期望分组。拆出单条奖项时，split_line 填这条记录的物理行号，否则填 null。"""
     return _record_simulation(
-        ctx.context, "simulate_oier_groups", _simulate_oier_groups,
-        name=name, expected_groups=expected_groups, split_line=split_line,
+        ctx.context,
+        "simulate_oier_groups",
+        _simulate_oier_groups,
+        name=name,
+        expected_groups=expected_groups,
+        split_line=split_line,
     )
 
 
-@function_tool
-async def find_school_placeholder() -> str:
-    """查找可复用的学校占位行，返回物理行号；无占位时可在末尾追加。"""
+def _find_school_placeholder() -> dict:
     for physical, _, text in iter_data_lines(DEFAULT_SCHOOL_FILE):
         if text == ",,":
-            return str(physical)
-    return "无可用占位行"
+            return {"physical_line": physical}
+    return {"physical_line": None, "message": "无可用占位行"}
+
+
+@function_tool
+def find_school_placeholder(ctx: RunContextWrapper[QueryContext]) -> str:
+    """查找可复用的学校占位行，返回物理行号；无占位时可在末尾追加。"""
+    return ctx.context.call_tool("find_school_placeholder", _find_school_placeholder)
 
 
 class SchoolChange(BaseModel):
@@ -246,7 +204,7 @@ def _check_school_groups(expected_groups: list[list[str]]) -> dict:
 
 
 @function_tool
-async def check_school_groups(
+def check_school_groups(
     ctx: RunContextWrapper[QueryContext], expected_groups: list[list[str]]
 ) -> str:
     """核对学校目前的分组。每组填写应属于同一条目的精确校名或别名。"""
@@ -291,17 +249,15 @@ def _simulate_school_changes(changes, append_row):
         append_row = append_row.strip()
         if append_row.startswith("#") or append_row.count(",") < 2:
             raise ValueError("候选追加行格式无效")
-        rows[-1] = rows[-1].rstrip("\r\n") + "\n"
+        if rows:
+            rows[-1] = rows[-1].rstrip("\r\n") + "\n"
         rows.append(append_row + "\n")
         verified_changes.append((len(rows), None, append_row))
 
-    output = StringIO()
-    with TemporaryDirectory(prefix="oierdb-school-plan-") as directory:
-        candidate = Path(directory) / "school.txt"
-        candidate.write_text("".join(rows), encoding="utf-8")
-        with redirect_stdout(output):
-            school_check.simulate(candidate, DEFAULT_RAW_FILE, DEFAULT_SCHOOL_FILE)
-    text = output.getvalue()
+    sim = school_check.simulate_school_table(
+        rows, raw_file=DEFAULT_RAW_FILE, school_file=DEFAULT_SCHOOL_FILE, label="candidate/school.txt"
+    )
+    text = school_check.format_simulation(sim)
     verified_changes.sort(key=lambda change: (change[1] in (None, ",,"), change[0]))
     before, before_names = _school_entries(old for _, old, _ in verified_changes)
     after, after_names = _school_entries(new for _, _, new in verified_changes)
@@ -320,7 +276,7 @@ def _simulate_school_changes(changes, append_row):
 
 
 @function_tool
-async def simulate_school_changes(
+def simulate_school_changes(
     ctx: RunContextWrapper[QueryContext],
     changes: Annotated[list[SchoolChange], Field(min_length=1, max_length=12)],
     append_row: SchoolRow | None,
@@ -347,40 +303,43 @@ def repair_agent_config(skills: list[RepairSkill]):
     return "\n\n".join(instructions), tools
 
 
-def _select_comparisons(section: RepairSection, queries: list[dict]) -> tuple[list[Comparison], bool]:
+def _select_comparisons(
+    section: RepairSection, simulations: dict[int, SimulationRecord]
+) -> tuple[list[Comparison], bool]:
     direction, subject = section.skill.split("-", 1)
     tools = {"simulate_oier_groups"} if subject == "oier" else {"check_school_groups", "simulate_school_changes"}
     rows = {}
     comparisons = []
     already_correct = bool(section.simulation_ids)
     for number in dict.fromkeys(section.simulation_ids):
-        if number > len(queries):
+        record = simulations.get(number)
+        if record is None:
             raise ValueError(f"模拟 {number} 不存在")
-        query = queries[number - 1]
-        comparison = query.get("comparison")
-        if query["tool"] not in tools:
+        if record.tool not in tools:
             raise ValueError(f"检查 {number} 与所选技能不匹配")
-        if query.get("already_correct"):
+        if record.already_correct:
             continue
         already_correct = False
-        if not comparison:
+        if not record.comparison:
             raise ValueError(f"检查 {number} 未得出结论")
-        if direction not in comparison["directions"]:
+        if direction not in record.comparison["directions"]:
             continue
-        for line, before, after in query["verified_changes"]:
+        for line, before, after in record.verified_changes:
             if rows.setdefault(line, (before, after)) != (before, after):
                 raise ValueError("拟议修改中的模拟对同一行给出了不同建议")
-        comparisons.append(comparison)
+        comparisons.append(record.comparison)
     return comparisons, already_correct
 
 
-def resolve_plan(plan: RepairPlan, skills: list[RepairSkill], queries: list[dict]) -> ResolvedRepair:
+def resolve_plan(
+    plan: RepairPlan, skills: list[RepairSkill], simulations: dict[int, SimulationRecord]
+) -> ResolvedRepair:
     if sorted(section.skill for section in plan.sections) != sorted(skills):
         raise ValueError("方案所用技能与分类结果不一致")
 
     result = ResolvedRepair()
     for section in plan.sections:
-        comparisons, already_correct = _select_comparisons(section, queries)
+        comparisons, already_correct = _select_comparisons(section, simulations)
         if comparisons:
             result.comparisons.extend((section.skill, comparison) for comparison in comparisons)
         elif already_correct:
