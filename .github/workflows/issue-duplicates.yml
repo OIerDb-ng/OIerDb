@@ -55,4 +55,6 @@ jobs:
           OIERDB_BOT_SLUG: ${{ steps.oierdb-bot-token.outputs.app-slug }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
-        run: python generator/tools/issue_duplicates.py --issue-number "$ISSUE_NUMBER"
+        run: |
+          : "${OIERDB_BOT_TOKEN:?Missing oierdb-bot installation token}"
+          python generator/issue_bot duplicates "$ISSUE_NUMBER"

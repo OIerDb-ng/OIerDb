@@ -1,48 +1,31 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
-from typing import Annotated, Literal, TypedDict
+import re
+from typing import Annotated, Any, TypedDict
 
 from agents import RunContextWrapper, function_tool
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from generator.agents.issue_queries import ISSUE_QUERY_TOOLS, QueryContext, SimulationRecord
-from generator.tools import oier_check, school_check
+from issue_bot.runtime import AgentSpec, run_agent
+from issue_bot.models import IssueBotError, IssueSnapshot, RepairSkill, SKILL_NAMES
+from issue_bot.workspace import QuerySession, READONLY_QUERY_TOOLS, _REPOSITORY_LOCK
 from loader import DEFAULT_RAW_FILE, DEFAULT_SCHOOL_FILE, iter_data_lines
+from tools import oier_check, school_check
 
-RepairSkill = Literal["merge-oier", "split-oier", "merge-school", "split-school"]
-SKILL_NAMES = {
-    "merge-oier": "合并选手",
-    "split-oier": "拆分选手",
-    "merge-school": "合并学校",
-    "split-school": "拆分学校",
-}
-SKILL_DIR = Path(__file__).resolve().parents[2] / ".agents" / "skills"
-REPAIR_INSTRUCTIONS = Path(__file__).with_suffix(".md")
+PROMPTS_DIR = Path(__file__).parent / "prompts"
+REPAIR_BASE_PROMPT = (PROMPTS_DIR / "repair.md").read_text(encoding="utf-8")
+REPAIR_OIER_PROMPT = (PROMPTS_DIR / "repair_oier.md").read_text(encoding="utf-8")
+REPAIR_SCHOOL_PROMPT = (PROMPTS_DIR / "repair_school.md").read_text(encoding="utf-8")
 
-LineNumber = Annotated[int, Field(gt=0)]
+REPAIR_COMMENT_MARKER = "<!-- oierdb-repair-plan -->"
+NO_ISSUE_MESSAGE = "经初步自动化分析发现目前 issue 中提到的问题在检查时已不存在，请检查问题描述是否正确"
+MARKDOWN_ENTITIES = str.maketrans({char: f"&#{ord(char)};" for char in "\\`*_{}[]<>&~|!#"})
+
+PositiveInt = Annotated[int, Field(gt=0)]
 SchoolRow = Annotated[str, Field(min_length=3, max_length=2000, pattern=r"^[^\r\n\x00]+$")]
-
-
-class RepairSection(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    skill: RepairSkill
-    simulation_ids: Annotated[list[LineNumber], Field(max_length=8)]
-    reason: Annotated[str, Field(min_length=1, max_length=500)] | None
-
-    @model_validator(mode="after")
-    def consistent_comparison(self):
-        if bool(self.simulation_ids) == bool(self.reason):
-            raise ValueError("请引用有结论的检查，或说明无法确定处理方案的原因")
-        return self
-
-
-class RepairPlan(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    sections: Annotated[list[RepairSection], Field(min_length=1, max_length=4)]
 
 
 class ComparisonEntry(TypedDict):
@@ -57,6 +40,45 @@ class Comparison(TypedDict):
     directions: list[str]
 
 
+@dataclass(frozen=True)
+class SimulationRecord:
+    tool: str
+    verified_changes: list[tuple[Any, ...]] = field(default_factory=list)
+    comparison: Comparison | None = None
+    already_correct: bool = False
+
+
+@dataclass
+class RepairSession(QuerySession):
+    simulations: dict[int, SimulationRecord] = field(default_factory=dict)
+
+    def register_simulation(self, record: SimulationRecord) -> int:
+        with _REPOSITORY_LOCK:
+            simulation_id = len(self.simulations) + 1
+            self.simulations[simulation_id] = record
+            return simulation_id
+
+
+class RepairSection(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    skill: RepairSkill
+    simulation_ids: Annotated[list[PositiveInt], Field(max_length=8)]
+    reason: Annotated[str, Field(min_length=1, max_length=500)] | None
+
+    @model_validator(mode="after")
+    def consistent_comparison(self) -> "RepairSection":
+        if bool(self.simulation_ids) == bool(self.reason):
+            raise ValueError("请引用有结论的检查，或说明无法确定处理方案的原因")
+        return self
+
+
+class RepairPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    sections: Annotated[list[RepairSection], Field(min_length=1, max_length=4)]
+
+
 @dataclass
 class ResolvedRepair:
     comparisons: list[tuple[RepairSkill, Comparison]] = field(default_factory=list)
@@ -64,11 +86,13 @@ class ResolvedRepair:
     unplanned: dict[RepairSkill, str] = field(default_factory=dict)
 
 
-def _record_simulation(context: QueryContext, tool: str, simulate: Callable[..., dict], **arguments) -> str:
-    result = context.run_tool(tool, simulate, **arguments)
+def _record_simulation(
+    session: RepairSession, tool: str, simulate: Callable[..., dict[str, Any]], **arguments: Any
+) -> str:
+    result = session.run_tool(tool, simulate, **arguments)
     comparison = result.pop("comparison", None)
     if result.get("verified") and comparison:
-        simulation_id = context.register_simulation(
+        simulation_id = session.register_simulation(
             SimulationRecord(
                 tool=tool,
                 verified_changes=list(result["changes"]),
@@ -79,14 +103,14 @@ def _record_simulation(context: QueryContext, tool: str, simulate: Callable[...,
         result["simulation_id"] = simulation_id
         result["directions"] = comparison["directions"]
     elif result.get("already_correct"):
-        simulation_id = context.register_simulation(
+        simulation_id = session.register_simulation(
             SimulationRecord(tool=tool, already_correct=True)
         )
         result["simulation_id"] = simulation_id
     return json.dumps(result, ensure_ascii=False)
 
 
-def _operation_directions(before, after):
+def _operation_directions(before: Any, after: Any) -> list[str]:
     directions = []
     if any(sum(bool(entry & other) for other in before) > 1 for entry in after):
         directions.append("merge")
@@ -101,8 +125,8 @@ def _award_text(row: oier_check.LineRecord) -> str:
     return f"{parsed.contest.name} {parsed.level}（{details}）" if details else f"{parsed.contest.name} {parsed.level}"
 
 
-def _oier_entries(groups, affected) -> list[ComparisonEntry]:
-    entries = [
+def _oier_entries(groups: list[list[oier_check.LineRecord]], affected: set[int]) -> list[ComparisonEntry]:
+    entries: list[ComparisonEntry] = [
         {"label": group[0].identifier, "items": [_award_text(row) for row in group]}
         for group in groups
         if any(row.phys_line in affected for row in group)
@@ -110,7 +134,9 @@ def _oier_entries(groups, affected) -> list[ComparisonEntry]:
     return sorted(entries, key=lambda entry: (not entry["label"], entry["label"]))
 
 
-def _simulate_oier_groups(name: str, expected_groups: list[list[int]], split_line: int | None = None) -> dict:
+def _simulate_oier_groups(
+    name: str, expected_groups: list[list[int]], split_line: int | None = None
+) -> dict[str, Any]:
     school_check.load_table(DEFAULT_SCHOOL_FILE)
     records, malformed = oier_check.load_name(name, DEFAULT_RAW_FILE)
     lines = [line for group in expected_groups for line in group]
@@ -125,7 +151,7 @@ def _simulate_oier_groups(name: str, expected_groups: list[list[int]], split_lin
 
     expected_sets = [frozenset(group) for group in expected_groups]
     plan = oier_check.plan_oier_groups(records, expected_sets, split_line=split_line)
-    result = {
+    result: dict[str, Any] = {
         "current_groups": [[row.phys_line for row in group] for group in plan.current_groups],
         "verified": plan.verified,
         "changes": plan.changes,
@@ -148,10 +174,10 @@ def _simulate_oier_groups(name: str, expected_groups: list[list[int]], split_lin
 
 @function_tool
 def simulate_oier_groups(
-    ctx: RunContextWrapper[QueryContext],
+    ctx: RunContextWrapper[RepairSession],
     name: str,
-    expected_groups: list[list[LineNumber]],
-    split_line: LineNumber | None = None,
+    expected_groups: list[list[PositiveInt]],
+    split_line: PositiveInt | None = None,
 ) -> str:
     """验证同名记录的期望分组。拆出单条奖项时，split_line 填这条记录的物理行号，否则填 null。"""
     return _record_simulation(
@@ -164,7 +190,7 @@ def simulate_oier_groups(
     )
 
 
-def _find_school_placeholder() -> dict:
+def _find_school_placeholder() -> dict[str, Any]:
     for physical, _, text in iter_data_lines(DEFAULT_SCHOOL_FILE):
         if text == ",,":
             return {"physical_line": physical}
@@ -172,7 +198,7 @@ def _find_school_placeholder() -> dict:
 
 
 @function_tool
-def find_school_placeholder(ctx: RunContextWrapper[QueryContext]) -> str:
+def find_school_placeholder(ctx: RunContextWrapper[RepairSession]) -> str:
     """查找可复用的学校占位行，返回物理行号；无占位时可在末尾追加。"""
     return ctx.context.call_tool("find_school_placeholder", _find_school_placeholder)
 
@@ -180,14 +206,14 @@ def find_school_placeholder(ctx: RunContextWrapper[QueryContext]) -> str:
 class SchoolChange(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    physical_line: LineNumber
+    physical_line: PositiveInt
     before: SchoolRow
     after: SchoolRow
 
 
-def _check_school_groups(expected_groups: list[list[str]]) -> dict:
+def _check_school_groups(expected_groups: list[list[str]]) -> dict[str, Any]:
     names = [name for group in expected_groups for name in group]
-    matches = {name: set() for name in names}
+    matches: dict[str, set[int]] = {name: set() for name in names}
     if len(matches) < 2 or len(matches) != len(names) or not all(expected_groups):
         raise ValueError("请提供至少两个已定位的校名，每个名称只填写一次")
 
@@ -205,7 +231,7 @@ def _check_school_groups(expected_groups: list[list[str]]) -> dict:
 
 @function_tool
 def check_school_groups(
-    ctx: RunContextWrapper[QueryContext], expected_groups: list[list[str]]
+    ctx: RunContextWrapper[RepairSession], expected_groups: list[list[str]]
 ) -> str:
     """核对学校目前的分组。每组填写应属于同一条目的精确校名或别名。"""
     return _record_simulation(
@@ -213,28 +239,30 @@ def check_school_groups(
     )
 
 
-def _school_entries(rows):
-    entries = []
-    names = []
+def _school_entries(rows: Any) -> tuple[list[ComparisonEntry], list[set[str]]]:
+    entries: list[ComparisonEntry] = []
+    names: list[set[str]] = []
     for row in rows:
         if not row or row == ",,":
             continue
         province, city, name, *aliases = row.split(",")
         location = " · ".join(value for value in (province, city) if value and value != name)
         label = f"{name}（{location}）" if location else name
-        aliases = list(dict.fromkeys(alias for alias in aliases if alias and alias != name))
-        entries.append({"label": label, "items": aliases})
-        names.append({name, *aliases})
+        clean_aliases = list(dict.fromkeys(alias for alias in aliases if alias and alias != name))
+        entries.append({"label": label, "items": clean_aliases})
+        names.append({name, *clean_aliases})
     return entries, names
 
 
-def _simulate_school_changes(changes, append_row):
+def _simulate_school_changes(
+    changes: list[dict[str, Any]], append_row: str | None
+) -> dict[str, Any]:
     with DEFAULT_SCHOOL_FILE.open(encoding="utf-8", newline="") as source:
         rows = source.readlines()
     lines = {change["physical_line"] for change in changes}
     if len(lines) != len(changes) or not changes:
         raise ValueError("请提供要改动的物理行，每行只能修改一次")
-    verified_changes = []
+    verified_changes: list[tuple[int, str | None, str]] = []
     for change in changes:
         physical = change["physical_line"]
         index = physical - 1
@@ -277,7 +305,7 @@ def _simulate_school_changes(changes, append_row):
 
 @function_tool
 def simulate_school_changes(
-    ctx: RunContextWrapper[QueryContext],
+    ctx: RunContextWrapper[RepairSession],
     changes: Annotated[list[SchoolChange], Field(min_length=1, max_length=12)],
     append_row: SchoolRow | None,
 ) -> str:
@@ -291,14 +319,14 @@ def simulate_school_changes(
     )
 
 
-def repair_agent_config(skills: list[RepairSkill]):
-    instructions = [REPAIR_INSTRUCTIONS.read_text(encoding="utf-8")]
-    for skill in skills:
-        instructions.append((SKILL_DIR / skill / "SKILL.md").read_text(encoding="utf-8"))
-    tools = list(ISSUE_QUERY_TOOLS)
+def repair_agent_config(skills: list[RepairSkill]) -> tuple[str, list[Any]]:
+    instructions = [REPAIR_BASE_PROMPT.strip()]
+    tools: list[Any] = list(READONLY_QUERY_TOOLS)
     if any(skill.endswith("-oier") for skill in skills):
+        instructions.append(REPAIR_OIER_PROMPT.strip())
         tools.append(simulate_oier_groups)
     if any(skill.endswith("-school") for skill in skills):
+        instructions.append(REPAIR_SCHOOL_PROMPT.strip())
         tools.extend((check_school_groups, find_school_placeholder, simulate_school_changes))
     return "\n\n".join(instructions), tools
 
@@ -308,8 +336,8 @@ def _select_comparisons(
 ) -> tuple[list[Comparison], bool]:
     direction, subject = section.skill.split("-", 1)
     tools = {"simulate_oier_groups"} if subject == "oier" else {"check_school_groups", "simulate_school_changes"}
-    rows = {}
-    comparisons = []
+    rows: dict[int, tuple[Any, Any]] = {}
+    comparisons: list[Comparison] = []
     already_correct = bool(section.simulation_ids)
     for number in dict.fromkeys(section.simulation_ids):
         record = simulations.get(number)
@@ -347,3 +375,72 @@ def resolve_plan(
         else:
             result.unplanned[section.skill] = section.reason or "模拟变更与所选技能的方向不一致"
     return result
+
+
+def run_repair(
+    api_key: str,
+    issue: IssueSnapshot,
+    session: RepairSession,
+    skills: list[RepairSkill],
+) -> ResolvedRepair:
+    instructions, tools = repair_agent_config(skills)
+    spec = AgentSpec[RepairSession, RepairPlan](
+        name="OIerDb issue repair plan",
+        label="修复方案",
+        header_title="OIerDb Issue Classification",
+        instructions=instructions,
+        output_type=RepairPlan,
+        tools=tools,
+        append_comment_guard=True,
+    )
+    payload = {"issue": issue.to_agent_payload(), "skills": skills, "warnings": session.warnings}
+    plan = run_agent(api_key, spec, payload, session, images=issue.images)
+    try:
+        return resolve_plan(plan, skills, session.simulations)
+    except ValueError as error:
+        raise IssueBotError(str(error)) from None
+
+
+def _markdown_text(value: str) -> str:
+    return " ".join(value.splitlines()).translate(MARKDOWN_ENTITIES)
+
+
+def _format_entries(entries: list[ComparisonEntry]) -> str:
+    lines = []
+    for entry in entries:
+        lines.append(f"- {_markdown_text(entry['label'] or '(空)')}")
+        lines.extend(f"  - {_markdown_text(item)}" for item in entry["items"])
+    return "\n".join(lines)
+
+
+def format_repair_comment(
+    comparisons: list[tuple[RepairSkill, Comparison]],
+    commit: str,
+    repository: str,
+    *,
+    already_correct: bool = False,
+) -> str | None:
+    if not comparisons and not already_correct:
+        return None
+    parts = [REPAIR_COMMENT_MARKER, "**预期处理前后对比**" if comparisons else NO_ISSUE_MESSAGE]
+    for skill, comparison in comparisons:
+        if len(comparisons) > 1:
+            target = comparison["target"]
+            title = SKILL_NAMES[skill] + (f"「{_markdown_text(target)}」" if target else "")
+            parts.append(f"**{title}**")
+        before, after = comparison["before"], comparison["after"]
+        current = "当前为单一条目：" if len(before) == 1 else f"当前为 {len(before)} 个条目："
+        direction = "合并" if skill.startswith("merge-") else "拆分"
+        parts.extend((current, _format_entries(before), f"应作如下{direction}：", _format_entries(after)))
+    generated_at = datetime.now(timezone(timedelta(hours=8))).isoformat(sep=" ", timespec="seconds")
+    footer_lines = ["<sub>此建议由 AI 生成，采纳前请检查准确性。</sub>"]
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit or ""):
+        footer_lines.append(
+            f"<sub>基于 [`{commit[:7]}`](https://github.com/{repository}/tree/{commit}) 时的仓库生成。</sub>"
+        )
+    footer_lines.append(f"<sub>最后更新于：{generated_at}</sub>")
+    parts.extend(("<hr />", "<br />".join(footer_lines)))
+    body = "\n\n".join(parts)
+    if len(body) > 60000:
+        raise IssueBotError("修复方案超出评论长度限制")
+    return body

@@ -1,26 +1,28 @@
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 import unicodedata
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from generator.agents.issue_repair import RepairSkill
+from issue_bot.runtime import AgentSpec, run_agent
+from issue_bot.models import IssueSnapshot, RepairSkill, SubjectKind
+from issue_bot.workspace import QuerySession, READONLY_QUERY_TOOLS
 
-CLASSIFICATION_PROMPT = Path(__file__).with_suffix(".md").read_text(encoding="utf-8")
+CLASSIFICATION_PROMPT = (Path(__file__).parent / "prompts" / "classify.md").read_text(encoding="utf-8")
 
 
 class ClassificationResult(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     applicable: bool
-    subjects: list[Literal["oier", "school"]]
+    subjects: list[SubjectKind]
     skills: list[RepairSkill]
     title: Annotated[str, Field(min_length=1, max_length=120)] | None
     summary: str = Field(max_length=1000)
 
     @field_validator("title")
     @classmethod
-    def single_line_title(cls, value):
+    def single_line_title(cls, value: str | None) -> str | None:
         if value is not None:
             if not value.strip() or any(
                 unicodedata.category(char) in {"Cc", "Cf", "Zl", "Zp"} for char in value
@@ -30,7 +32,7 @@ class ClassificationResult(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def consistent_classification(self):
+    def consistent_classification(self) -> "ClassificationResult":
         if any(skill.rsplit("-", 1)[1] not in self.subjects for skill in self.skills):
             raise ValueError("修复技能必须与对象分类对应")
         if not self.applicable and (self.title is not None or self.subjects or self.skills):
@@ -38,3 +40,21 @@ class ClassificationResult(BaseModel):
         self.subjects = list(dict.fromkeys(self.subjects))
         self.skills = list(dict.fromkeys(self.skills))
         return self
+
+
+def run_classification(
+    api_key: str,
+    issue: IssueSnapshot,
+    session: QuerySession,
+) -> ClassificationResult:
+    spec = AgentSpec[QuerySession, ClassificationResult](
+        name="OIerDb issue classification",
+        label="分类",
+        header_title="OIerDb Issue Classification",
+        instructions=CLASSIFICATION_PROMPT,
+        output_type=ClassificationResult,
+        tools=READONLY_QUERY_TOOLS,
+        append_comment_guard=True,
+    )
+    payload = {"issue": issue.to_agent_payload(), "warnings": session.warnings}
+    return run_agent(api_key, spec, payload, session, images=issue.images)

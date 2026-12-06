@@ -51,7 +51,7 @@ jobs:
           private-key: ${{ secrets.OIERDB_BOT_PRIVATE_KEY }}
           permission-issues: write
 
-      - name: Classify issue and propose repairs
+      - name: Triage issue and propose repairs
         env:
           GITHUB_TOKEN: ${{ github.token }}
           OIERDB_BOT_TOKEN: ${{ steps.oierdb-bot-token.outputs.token }}
@@ -60,4 +60,4 @@ jobs:
           ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
         run: |
           : "${OIERDB_BOT_TOKEN:?Missing oierdb-bot installation token}"
-          python generator/tools/issue_classify.py --issue-number "$ISSUE_NUMBER" --plan-repair
+          python generator/issue_bot triage "$ISSUE_NUMBER"
