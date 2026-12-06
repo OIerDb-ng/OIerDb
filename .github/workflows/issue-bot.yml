@@ -1,0 +1,84 @@
+name: Issue bot
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+  issue_comment:
+    types: [created, edited]
+  pull_request_review:
+    types: [submitted]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue number to triage and sync PR
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: issue-bot-${{ github.event.issue.number || github.event.pull_request.number || inputs.issue_number }}
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.sender.type != 'Bot' && !endsWith(github.event.sender.login, '[bot]') && (
+        (github.event_name == 'issues' &&
+          github.event.issue.state == 'open' &&
+          github.event.issue.user.type != 'Bot' &&
+          !github.event.issue.pull_request) ||
+        (github.event_name == 'issue_comment' &&
+          github.event.issue.state == 'open' &&
+          github.event.comment.user.type != 'Bot' &&
+          !endsWith(github.event.comment.user.login, '[bot]') && (
+            (!github.event.issue.pull_request && github.event.issue.user.type != 'Bot') ||
+            (github.event.issue.pull_request && contains(github.event.issue.body, '<!-- oierdb-issue-pr: #'))
+          )) ||
+        (github.event_name == 'pull_request_review' &&
+          github.event.pull_request.state == 'open' &&
+          github.event.review.user.type != 'Bot' &&
+          !endsWith(github.event.review.user.login, '[bot]') &&
+          contains(github.event.pull_request.body, '<!-- oierdb-issue-pr: #') &&
+          (github.event.review.state != 'approved' || github.event.review.body != ''))
+      ))
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: generator/requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r generator/requirements.txt
+
+      - name: Create oierdb-bot installation token
+        id: oierdb-bot-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.OIERDB_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.OIERDB_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+
+      - name: Triage issue and sync repair PR
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OIERDB_BOT_TOKEN: ${{ steps.oierdb-bot-token.outputs.token }}
+          OIERDB_BOT_SLUG: ${{ steps.oierdb-bot-token.outputs.app-slug }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+        run: |
+          : "${OIERDB_BOT_TOKEN:?Missing oierdb-bot installation token}"
+          python generator/issue_bot triage ${ISSUE_NUMBER:+"$ISSUE_NUMBER"}
