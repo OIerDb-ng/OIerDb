@@ -9,6 +9,7 @@ from contest import Contest
 from oier import OIer
 from loader import parse_raw_line, parse_school_line
 from school import School
+from sqlite_export import export_sqlite
 from sys import argv, stderr, executable
 from tqdm import tqdm
 import subprocess
@@ -338,6 +339,14 @@ def __main__():
 
     report_status("输出静态 JSON 信息中")
     update_static()
+
+    if "--skip-sqlite" not in argv:
+        report_status("输出 SQLite 数据库中")
+        sqlite_info = export_sqlite("dist")
+        print(
+            f"SQLite 导出完成: {sqlite_info['path']} ({sqlite_info['size']} bytes)",
+            file=stderr,
+        )
 
 
 if __name__ == "__main__":
