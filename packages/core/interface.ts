@@ -40,7 +40,6 @@ export interface DbOIer {
 
   /** 登记姓名 */
   name: string;
-  loweredName: string;
   /** 拼音首字母 */
   initials: string;
   /** 初中入学年份 */
@@ -53,8 +52,6 @@ export interface DbOIer {
   oierdbScore: number;
   /** CCF 等级 */
   ccfLevel: number;
-  /** CCF 分数 */
-  ccfScore: number;
   /** 排名 */
   rank: number;
 }
