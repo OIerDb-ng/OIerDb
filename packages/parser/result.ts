@@ -53,7 +53,7 @@ export class ResultParser {
   }
 
   private parseLine(line: string): ParsedOIer {
-    const [uid_, initials, name, gender, enrollMiddle, dbScore_, ccfScore, ccfLevel, compressedRecords] = line.split(',');
+    const [uid_, initials, name, gender, enrollMiddle, dbScore_, _ccfScore, ccfLevel, compressedRecords] = line.split(',');
 
     const uid = Number(uid_);
     const dbScore = Number(dbScore_);
@@ -65,7 +65,6 @@ export class ResultParser {
       gender: Number(gender) as Gender,
       enrollMiddle: Number(enrollMiddle),
       oierdbScore: dbScore,
-      ccfScore: Number(ccfScore),
       ccfLevel: Number(ccfLevel),
       rank: dbScore === this.lastScore ? this.lastRank : this.parsedCount,
       records: compressedRecords.split('/').map(record => this.parseRecord(record, uid)),

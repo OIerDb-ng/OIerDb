@@ -18,7 +18,6 @@
  * @property {string} name
  * @property {string} lowered_name
  * @property {number} ccf_level
- * @property {number} ccf_score
  * @property {number} enroll_middle
  * @property {string} initials
  * @property {number} oierdb_score

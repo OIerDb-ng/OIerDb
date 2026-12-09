@@ -12,7 +12,6 @@ export class OIer {
   name: string;
   lowered_name: string;
   ccf_level: number;
-  ccf_score: number;
   enroll_middle: number;
   initials: string;
   oierdb_score: number;
@@ -152,7 +151,6 @@ export class OIerDbDataBuilder {
         gender: parsed.gender,
         enroll_middle: parsed.enrollMiddle,
         oierdb_score: parsed.oierdbScore,
-        ccf_score: parsed.ccfScore,
         ccf_level: parsed.ccfLevel,
         rank: parsed.rank,
       });
