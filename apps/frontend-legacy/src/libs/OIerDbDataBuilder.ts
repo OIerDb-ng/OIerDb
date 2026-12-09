@@ -146,7 +146,7 @@ export class OIerDbDataBuilder {
       const oier: OIer = new OIer({
         uid: parsed.uid,
         name: parsed.name,
-        lowered_name: parsed.loweredName,
+        lowered_name: parsed.name.toLowerCase(),
         initials: parsed.initials,
         gender: parsed.gender,
         enroll_middle: parsed.enrollMiddle,

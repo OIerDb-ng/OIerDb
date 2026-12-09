@@ -60,7 +60,6 @@ export class ResultParser {
     const oier: ParsedOIer = {
       uid: uid,
       name,
-      loweredName: name.toLowerCase(),
       initials,
       gender: Number(gender) as Gender,
       enrollMiddle: Number(enrollMiddle),
