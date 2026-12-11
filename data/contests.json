@@ -1063,5 +1063,12 @@
     "type": "NOIP",
     "year": 2026,
     "capacity": 7958
+  },
+  {
+    "fall_semester": true,
+    "full_score": 400,
+    "name": "NGOI2027",
+    "type": "NGOI",
+    "year": 2026
   }
 ]
