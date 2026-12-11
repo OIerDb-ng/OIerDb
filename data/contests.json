@@ -1055,5 +1055,13 @@
     "type": "CSP入门",
     "year": 2026,
     "capacity": 43864
+  },
+  {
+    "fall_semester": true,
+    "full_score": 400,
+    "name": "NOIP2026",
+    "type": "NOIP",
+    "year": 2026,
+    "capacity": 7958
   }
 ]
