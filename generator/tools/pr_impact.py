@@ -43,7 +43,7 @@ class SchoolEntry(NamedTuple):
         return ((self.province, name) for name in (self.name, *self.aliases))
 
 
-def load_snapshot(path):
+def load_snapshot(path, *, by_line=False):
     try:
         util.load_data(path)
     except (ValueError, TypeError, KeyError, AttributeError):
@@ -74,7 +74,7 @@ def load_snapshot(path):
         for number, line in lines:
             try:
                 parsed = parse_raw_line(line)
-                records[parsed.to_record(parsed)] = line
+                records[parsed.to_record(parsed)] = number if by_line else line
             except (ValueError, TypeError):
                 raise ValueError(f"raw.txt 第 {number} 行格式无效或引用无法解析") from None
         people[name] = tuple(sorted(
@@ -215,6 +215,12 @@ def format_report(before, after, footer):
     people_before, schools_before = before
     people_after, schools_after = after
     people = people_changes(people_before, people_after)
+    sample = people[:SAMPLE_SIZE]
+    namesakes = []
+    for name, _, _ in sample:
+        unchanged = Counter(people_before.get(name, ())) & Counter(people_after.get(name, ()))
+        if unchanged:
+            namesakes.append((name, sorted(unchanged.elements())))
     schools = school_changes(schools_before, schools_after)
     people_counts = count_delta(sum(map(len, people_before.values())), sum(map(len, people_after.values())))
     school_counts = count_delta(len(schools_before), len(schools_after))
@@ -230,15 +236,22 @@ def format_report(before, after, footer):
     for limit in (None, 8, 1):
         people_rows = (
             ([person_cell(name, left, limit)], [person_cell(name, right, limit)])
-            for name, left, right in people[:SAMPLE_SIZE]
+            for name, left, right in sample
         )
+        people_section = comparison_section("选手", people_rows, len(people))
+        if namesakes:
+            count = sum(len(groups) for _, groups in namesakes)
+            entries = "\n".join(person_cell(name, groups, limit) for name, groups in namesakes)
+            people_section += (
+                f"\n\n<details>\n<summary>其他同名选手（{count} 人，未变化）</summary>\n{entries}\n</details>"
+            )
         school_rows = (
             (school_cells(left, limit), school_cells(right, limit))
             for left, right in schools[:SAMPLE_SIZE]
         )
         body = "\n\n".join((
             intro,
-            comparison_section("选手", people_rows, len(people)),
+            people_section,
             comparison_section("学校", school_rows, len(schools)),
             footer,
         ))

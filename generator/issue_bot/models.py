@@ -105,8 +105,15 @@ class CommitTarget:
     provinces: tuple[str, ...] = ()
 
 
+class OierGroupChange(TypedDict):
+    before: list[list[int]]
+    after: list[list[int]]
+    records: list[dict[str, int | str]]
+
+
 @dataclass(frozen=True)
 class MaterializedPatch:
     changed_files: dict[str, bytes]
     commit_title: str
     commit_body: str
+    group_changes: dict[str, OierGroupChange] = field(default_factory=dict)

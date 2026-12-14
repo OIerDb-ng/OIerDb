@@ -30,6 +30,7 @@ PROMPTS_DIR = Path(__file__).parent / "prompts"
 REPAIR_BASE_PROMPT = (PROMPTS_DIR / "repair.md").read_text(encoding="utf-8")
 REPAIR_OIER_PROMPT = (PROMPTS_DIR / "repair_oier.md").read_text(encoding="utf-8")
 REPAIR_SCHOOL_PROMPT = (PROMPTS_DIR / "repair_school.md").read_text(encoding="utf-8")
+REVIEW_GROUPS_PROMPT = (PROMPTS_DIR / "review_groups.md").read_text(encoding="utf-8")
 
 REPAIR_COMMENT_MARKER = "<!-- oierdb-repair-plan -->"
 PR_FEEDBACK_MARKER = "<!-- oierdb-pr-feedback -->"
@@ -97,6 +98,19 @@ class RepairPlan(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     sections: Annotated[list[RepairSection], Field(min_length=1, max_length=5)]
+
+
+class GroupConcern(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    skill: RepairSkill
+    reason: str
+
+
+class GroupReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    concerns: list[GroupConcern]
 
 
 @dataclass
@@ -601,7 +615,7 @@ def run_repair(
     payload = {"issue": issue.to_agent_payload(), "skills": skills, "warnings": session.warnings}
     plan = run_agent(api_key, spec, payload, session, images=issue.images)
     try:
-        return resolve_plan(
+        repair = resolve_plan(
             plan,
             skills,
             session.simulations,
@@ -613,6 +627,23 @@ def run_repair(
         )
     except ValueError as error:
         raise IssueBotError(str(error)) from None
+
+    if repair.patch and repair.patch.group_changes:
+        review_spec = AgentSpec[None, GroupReview](
+            name="OIerDb grouping review",
+            label="选手分组复核",
+            header_title="OIerDb Grouping Review",
+            instructions=REVIEW_GROUPS_PROMPT,
+            output_type=GroupReview,
+            append_comment_guard=True,
+        )
+        payload["group_changes"] = repair.patch.group_changes
+        payload["school_changes"] = [entry for skill, entry in repair.comparisons if skill.endswith("-school")]
+        review = run_agent(api_key, review_spec, payload, images=issue.images)
+        if review.concerns:
+            repair.unplanned = {item.skill: item.reason for item in review.concerns}
+            repair.patch = None
+    return repair
 
 
 def _markdown_text(value: str) -> str:

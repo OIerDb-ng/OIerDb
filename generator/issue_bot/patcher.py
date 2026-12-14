@@ -9,11 +9,12 @@ from issue_bot.models import (
     CommitTarget,
     MaterializedPatch,
     OierExpectationCheck,
+    OierGroupChange,
     RawIdentifierEdit,
     SchoolRowEdit,
 )
 from loader import DEFAULT_RAW_FILE, DEFAULT_SCHOOL_FILE, iter_text_lines, reload_schools
-from tools import oier_check, pr_impact, school_check
+from tools import pr_impact, school_check
 import util
 
 SAFE_IDENTIFIER_RE = re.compile(r"^[^\r\n,\x00]*$")
@@ -123,7 +124,8 @@ def materialize_patch(
 ) -> MaterializedPatch:
     raw_before = raw_file.read_text(encoding="utf-8")
     school_before = school_file.read_text(encoding="utf-8")
-    raw_after_lines = _apply_raw_edits(raw_before.splitlines(keepends=True), raw_edits)
+    raw_before_lines = raw_before.splitlines(keepends=True)
+    raw_after_lines = _apply_raw_edits(raw_before_lines, raw_edits)
     school_after_lines = _apply_school_edits(school_before.splitlines(keepends=True), school_edits)
     raw_after = "".join(raw_after_lines)
     school_after = "".join(school_after_lines)
@@ -146,28 +148,52 @@ def materialize_patch(
                 (candidate / name).symlink_to(src.resolve())
 
         try:
+            before = {}
             if "data/school.txt" in changed_files:
-                school_check.simulate_school_table(
+                school_sim = school_check.simulate_school_table(
                     school_after_lines,
-                    raw_file=candidate / "raw.txt",
+                    raw_file=raw_file,
                     school_file=school_file,
                     label="candidate/school.txt",
                 )
-            if oier_checks:
-                reload_schools(candidate / "school.txt")
-                for check in oier_checks:
-                    records, malformed = oier_check.load_name(check.name, candidate / "raw.txt")
-                    if not records or malformed:
-                        raise ValueError(f"姓名「{check.name}」校验失败")
-                    exp = oier_check.Expectation(list(check.expected_groups), records)
-                    if not exp.all_ok(oier_check.apply_and_simulate(records, {})):
-                        raise ValueError(f"组合补丁后姓名「{check.name}」分组与期望不一致")
-            pr_impact.load_snapshot(candidate)
+                before.update((name, groups) for name, groups, _ in school_sim.group_changes)
+            names = {edit.name for edit in raw_edits} | {check.name for check in oier_checks}
+            if names:
+                reload_schools(school_file)
+                before.update(school_check.collect_groups(names, raw_file))
+
+            people, _ = pr_impact.load_snapshot(candidate, by_line=True)
+            after = {name: set(map(frozenset, people[name])) for name in before}
+            for check in oier_checks:
+                if after.get(check.name) != set(check.expected_groups):
+                    raise ValueError(f"组合补丁后姓名「{check.name}」分组与期望不一致")
         finally:
             util.load_data(source_dir)
             reload_schools(school_file)
 
+    group_changes: dict[str, OierGroupChange] = {
+        name: {
+            "before": sorted(map(sorted, groups)),
+            "after": sorted(map(sorted, after[name])),
+            "records": [],
+        }
+        for name, groups in before.items()
+        if groups != after[name]
+    }
+    if group_changes:
+        for physical, valid, text in iter_text_lines(raw_before_lines):
+            name = text.split(",", 3)[2]
+            if name in group_changes:
+                group_changes[name]["records"].append({
+                    "physical_line": physical,
+                    "valid_line": valid,
+                    "raw": text,
+                    "identifier_after": raw_after_lines[physical - 1].strip().rsplit(",", 1)[1],
+                })
+
     title, body = _commit_message(
         targets, repository=repository, issue_number=issue_number, fallback_title=fallback_title
     )
-    return MaterializedPatch(changed_files=changed_files, commit_title=title, commit_body=body)
+    return MaterializedPatch(
+        changed_files=changed_files, commit_title=title, commit_body=body, group_changes=group_changes
+    )
