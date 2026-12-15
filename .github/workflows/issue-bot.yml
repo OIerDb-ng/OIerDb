@@ -16,6 +16,8 @@ on:
 
 permissions:
   contents: read
+  issues: read
+  pull-requests: read
 
 concurrency:
   group: issue-bot-${{ github.event.issue.number || github.event.pull_request.number || inputs.issue_number }}
@@ -59,10 +61,25 @@ jobs:
           cache: pip
           cache-dependency-path: generator/requirements.txt
 
+      - name: Identify triggering event
+        id: event
+        run: python generator/issue_bot/events.py
+
+      - name: Check completed event
+        if: steps.event.outputs.key != ''
+        id: completed
+        uses: actions/cache/restore@v5
+        with:
+          path: .issue-bot-completed
+          key: ${{ steps.event.outputs.key }}
+          lookup-only: true
+
       - name: Install dependencies
+        if: steps.completed.outputs.cache-hit != 'true'
         run: python -m pip install -r generator/requirements.txt
 
       - name: Create oierdb-bot installation token
+        if: steps.completed.outputs.cache-hit != 'true'
         id: oierdb-bot-token
         uses: actions/create-github-app-token@v3
         with:
@@ -73,6 +90,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Triage issue and sync repair PR
+        if: steps.completed.outputs.cache-hit != 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           OIERDB_BOT_TOKEN: ${{ steps.oierdb-bot-token.outputs.token }}
@@ -82,3 +100,11 @@ jobs:
         run: |
           : "${OIERDB_BOT_TOKEN:?Missing oierdb-bot installation token}"
           python generator/issue_bot triage ${ISSUE_NUMBER:+"$ISSUE_NUMBER"}
+          touch .issue-bot-completed
+
+      - name: Record completed event
+        if: success() && steps.event.outputs.key != '' && steps.completed.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: .issue-bot-completed
+          key: ${{ steps.event.outputs.key }}

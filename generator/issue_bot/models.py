@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
 
+from issue_bot.events import Trigger
+
 RepairSkill = Literal["merge-oier", "split-oier", "merge-school", "split-school", "edit-school"]
 SubjectKind = Literal["oier", "school"]
 
@@ -28,25 +30,9 @@ class IssueSummary(TypedDict):
 @dataclass
 class LinkedPullRequestSnapshot:
     number: int
-    html_url: str
     title: str
-    head_ref: str
-    mergeable: bool | None = None
     current_patch: str = ""
-    comments: list[dict[str, Any]] = field(default_factory=list)
-    reviews: list[dict[str, Any]] = field(default_factory=list)
-    review_comments: list[dict[str, Any]] = field(default_factory=list)
-
-    def to_agent_payload(self) -> dict[str, Any]:
-        return {
-            "number": self.number,
-            "title": self.title,
-            "head_ref": self.head_ref,
-            "current_patch": self.current_patch,
-            "comments": self.comments,
-            "reviews": self.reviews,
-            "review_comments": self.review_comments,
-        }
+    effects: str = ""
 
 
 @dataclass
@@ -54,27 +40,17 @@ class IssueSnapshot:
     number: int
     title: str
     body: str
-    state: str
-    state_reason: str | None
-    labels: list[str]
-    author: str = ""
-    comments: list[dict[str, Any]] = field(default_factory=list)
+    author: str
+    created: str
+    trigger: Trigger | None
     linked_pr: LinkedPullRequestSnapshot | None = None
     images: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-
-    def to_agent_payload(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "number": self.number,
-            "author": self.author,
-            "title": self.title,
-            "body": self.body,
-            "labels": self.labels,
-            "comments": self.comments,
-        }
-        if self.linked_pr is not None:
-            payload["linked_pr"] = self.linked_pr.to_agent_payload()
-        return payload
+    feedback: list[dict[str, Any]] = field(default_factory=list)
+    timeline: list[dict[str, Any]] = field(default_factory=list)
+    image_numbers: dict[str, int] = field(default_factory=dict)
+    revision: str = ""
+    stale: bool = False
 
 
 @dataclass(frozen=True)
@@ -102,7 +78,7 @@ class OierExpectationCheck:
 class CommitTarget:
     kind: SubjectKind
     label: str
-    provinces: tuple[str, ...] = ()
+    provinces: tuple[str, ...]
 
 
 class OierGroupChange(TypedDict):
@@ -116,4 +92,4 @@ class MaterializedPatch:
     changed_files: dict[str, bytes]
     commit_title: str
     commit_body: str
-    group_changes: dict[str, OierGroupChange] = field(default_factory=dict)
+    group_changes: dict[str, OierGroupChange]

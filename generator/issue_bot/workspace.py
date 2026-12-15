@@ -1,117 +1,312 @@
-from collections.abc import Callable
-import copy
-from dataclasses import dataclass, field
-import json
-import os
-from pathlib import Path
-import subprocess
 import threading
-from typing import Annotated, Any
+from dataclasses import dataclass, field
+from functools import wraps
+from typing import Annotated, Literal
 
 from agents import RunContextWrapper, function_tool
 from pydantic import Field
 
-from query import lookup_oiers, lookup_schools, search_schools
+from issue_bot.snapshots import VERSIONS, Snapshots, Version
+from loader import iter_data_lines, parse_raw_line, reload_schools
+from query import lookup_oiers, lookup_schools, search_schools as search_school_names
+from tools.school_check import collect_groups
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 _REPOSITORY_LOCK = threading.Lock()
-
-
-def current_commit_sha() -> str:
-    if env_sha := os.environ.get("GITHUB_SHA", "").strip():
-        return env_sha
-    try:
-        return subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        return ""
-
-
-class RepoQueryCache:
-    """在单次工作流运行内共享的只读查询缓存，避免分类与修复阶段重复全表扫描。"""
-
-    def __init__(self) -> None:
-        self._entries: dict[tuple[str, str], dict[str, Any]] = {}
-
-    def get_or_load(
-        self, tool: str, arguments: dict[str, Any], loader: Callable[[], dict[str, Any]]
-    ) -> dict[str, Any]:
-        key = (tool, json.dumps(arguments, ensure_ascii=False, sort_keys=True))
-        if key not in self._entries:
-            self._entries[key] = loader()
-        return copy.deepcopy(self._entries[key])
+RecordLimit = Annotated[int, Field(ge=0, le=200)]
+Offset = Annotated[int, Field(ge=0)]
 
 
 @dataclass
 class QuerySession:
-    warnings: list[str] = field(default_factory=list)
-    cache: RepoQueryCache | None = field(default=None, repr=False)
+    snapshots: Snapshots
+    cache: dict = field(default_factory=dict)
 
-    def run_tool(
-        self,
-        tool: str,
-        callback: Callable[..., dict[str, Any]],
-        *,
-        cacheable: bool = False,
-        **arguments: Any,
-    ) -> dict[str, Any]:
+    def lookup(self, version, query, **args):
+        files = self.snapshots.files(version)
+        key = (files, query, tuple(args.items()))
+        if key not in self.cache:
+            self.cache[key] = query(raw_file=files.raw, school_file=files.school, **args)
+        return self.cache[key]
+
+    def school_result(self, version, tool, matched, details):
+        status = "符合期望" if matched else "不符合期望"
+        return f"## {VERSIONS[version]} · 学校核对 · {status}\n\n{details}"
+
+
+def repo_tool(func):
+    @wraps(func)
+    def run(*args, **kwargs):
+        # 学校注册表由生成器全局共享。
         with _REPOSITORY_LOCK:
-            try:
-                if cacheable and self.cache is not None:
-                    return self.cache.get_or_load(tool, arguments, lambda: callback(**arguments))
-                return callback(**arguments)
-            except (ValueError, OSError) as error:
-                message = f"{tool} 查询失败：{error}"
-                self.warnings.append(message)
-                return {"error": message}
+            return func(*args, **kwargs)
 
-    def call_tool(
-        self,
-        tool: str,
-        callback: Callable[..., dict[str, Any]],
-        *,
-        cacheable: bool = False,
-        **arguments: Any,
-    ) -> str:
-        return json.dumps(self.run_tool(tool, callback, cacheable=cacheable, **arguments), ensure_ascii=False)
+    return function_tool(run, failure_error_function=None)
 
 
-RecordLimit = Annotated[int, Field(ge=0, le=200)]
+def _page(total, offset, limit):
+    if not limit:
+        return f"共 {total} 条，仅显示摘要"
+    if offset >= total:
+        return f"共 {total} 条，本页无记录"
+    end = min(total, offset + limit)
+    more = f"，下一页 offset={end}" if end < total else ""
+    return f"共 {total} 条，第 {offset + 1}–{end} 条{more}"
 
 
-@function_tool
-def get_oier(ctx: RunContextWrapper[QuerySession], uid: int, record_limit: RecordLimit = 100) -> str:
-    """按 UID 查询选手及参赛记录。"""
-    return ctx.context.call_tool("get_oier", lookup_oiers, cacheable=True, uids=[uid], limit=record_limit)
+def _table(header, rows):
+    def row(values):
+        return "| " + " | ".join(str(v).replace("|", "\\|").replace("\n", " ") for v in values) + " |"
+
+    return "\n".join([row(header), row(["---"] * len(header)), *(row(values) for values in rows)])
 
 
-@function_tool
-def find_oiers(ctx: RunContextWrapper[QuerySession], name: str, record_limit: RecordLimit = 100) -> str:
-    """按完整姓名查询全部同名选手分组。"""
-    return ctx.context.call_tool("find_oiers", lookup_oiers, cacheable=True, names=[name], limit=record_limit)
+def _records(profile, offset, limit):
+    lines = [_page(profile["record_count"], offset, limit)]
+    rows = []
+    for r in profile["records"]:
+        school = r["original_school_name"]
+        if school != r["school_name"]:
+            school += " → " + r["school_name"]
+        if r["school_resolution"] == "global_fallback":
+            school += "（全局回退）"
+        rows.append(
+            (
+                r["physical_line"],
+                r["name"],
+                r["contest"],
+                r["award"],
+                r["grade"],
+                r["gender"],
+                r["score"],
+                r["province"],
+                school,
+                r["school_id"],
+                r["school_province"],
+                r["identifier"] or "空",
+            )
+        )
+    if rows:
+        headers = "物理行 姓名 比赛 奖项 年级 性别 分数 参赛省 学校 学校ID 所在地 标识符".split()
+        keep, common = [], []
+        for i, label in enumerate(headers):
+            if label == "姓名" and "uid" in profile:
+                continue
+            if label in ("学校ID", "所在地") and "id" in profile:
+                continue
+            if len(rows) > 1 and label not in ("物理行", "比赛", "奖项") and len({r[i] for r in rows}) == 1:
+                if rows[0][i] != "":
+                    common.append(f"{label} {rows[0][i]}")
+            else:
+                keep.append(i)
+        if common:
+            lines.append("本页共用　" + " · ".join(common))
+        lines.append(_table([headers[i] for i in keep], [[r[i] for i in keep] for r in rows]))
+    return "\n\n".join(lines)
 
 
-@function_tool
-def get_school(
-    ctx: RunContextWrapper[QuerySession], school_id: int, record_limit: RecordLimit = 20
-) -> str:
-    """按学校 ID 查询学校及关联记录。"""
-    return ctx.context.call_tool("get_school", lookup_schools, cacheable=True, ids=[school_id], limit=record_limit)
-
-
-@function_tool(name_override="search_schools")
-def find_schools(
-    ctx: RunContextWrapper[QuerySession], keyword: str, province: str | None = None
-) -> str:
-    """按校名或别名片段搜索学校 ID，可限定省份。"""
-    return ctx.context.call_tool(
-        "search_schools", search_schools, cacheable=True, keyword=keyword, province=province
+def _oiers(session, version, offset, limit, **args):
+    data = session.lookup(version, lookup_oiers, offset=offset, limit=limit, **args)
+    title = f"## {VERSIONS[version]} · 选手\n\n"
+    if not data["matches"]:
+        return title + (
+            "该 UID 已失效，请按姓名查询"
+            if data["requests"][0]["status"] == "not_current_uid"
+            else "未找到选手"
+        )
+    return title + "\n\n".join(
+        f"### {p['name']} · UID {p['uid']} · 估计初中入学年份 {p['estimated_enrollment_year']}\n\n"
+        + _records(p, offset, limit)
+        for p in data["matches"]
     )
 
 
-READONLY_QUERY_TOOLS = [get_oier, find_oiers, get_school, find_schools]
+@repo_tool
+def get_oier(
+    ctx: RunContextWrapper[QuerySession],
+    uid: int,
+    version: Version = "base",
+    offset: Offset = 0,
+    limit: RecordLimit = 100,
+) -> str:
+    """按 UID 查询选手及参赛记录。limit 为 0 时仅返回摘要。"""
+    return _oiers(ctx.context, version, offset, limit, uids=(uid,))
+
+
+@repo_tool
+def find_oiers(
+    ctx: RunContextWrapper[QuerySession],
+    name: str,
+    version: Version = "base",
+    offset: Offset = 0,
+    limit: RecordLimit = 100,
+) -> str:
+    """按完整姓名查询全部同名分组。offset 和 limit 分别作用于每组的获奖记录。"""
+    return _oiers(ctx.context, version, offset, limit, names=(name,))
+
+
+@repo_tool
+def get_school(
+    ctx: RunContextWrapper[QuerySession],
+    school_id: int,
+    version: Version = "base",
+    offset: Offset = 0,
+    limit: RecordLimit = 20,
+) -> str:
+    """按学校 ID 查询正式名、别名和关联获奖记录。limit 为 0 时仅返回摘要。"""
+    data = ctx.context.lookup(version, lookup_schools, ids=(school_id,), offset=offset, limit=limit)
+    if not data["matches"]:
+        return f"{VERSIONS[version]} 未找到学校 {school_id}"
+    school = data["matches"][0]
+    title = f"## {VERSIONS[version]} · {school['name'] or '占位行'} · ID {school_id} · 物理行 {school['physical_line']}"
+    if school["placeholder"]:
+        return title
+    counts = "、".join(
+        f"{c['original_school_name']}（{c['province']}）×{c['count']}" for c in school["record_counts"]
+    )
+    return "\n\n".join(
+        [
+            title,
+            f"{school['province']} / {school['city']}　别名　{'、'.join(school['aliases']) or '无'}",
+            f"共 {school['member_count']} 个姓名　{counts}",
+            _records(school, offset, limit),
+        ]
+    )
+
+
+@repo_tool
+def search_schools(
+    ctx: RunContextWrapper[QuerySession],
+    keyword: str,
+    province: str | None = None,
+    version: Version = "base",
+    offset: Offset = 0,
+    limit: Annotated[int, Field(ge=1, le=100)] = 20,
+) -> str:
+    """按校名或别名片段搜索学校 ID，可限定省份。"""
+    data = ctx.context.lookup(
+        version, search_school_names, keyword=keyword, province=province, offset=offset, limit=limit
+    )
+    summary = f"## {VERSIONS[version]} · " + _page(data["match_count"], offset, limit)
+    rows = [(s["id"], s["province"], s["city"], s["name"], "、".join(s["aliases"])) for s in data["matches"]]
+    if not rows:
+        return summary
+    return summary + "\n\n" + _table(["ID", "省份", "城市", "正式名称", "别名"], rows)
+
+
+@repo_tool
+def get_data_lines(
+    ctx: RunContextWrapper[QuerySession],
+    file: Literal["raw", "school"],
+    lines: Annotated[list[Annotated[int, Field(gt=0)]], Field(min_length=1, max_length=50)],
+    version: Version = "base",
+) -> str:
+    """按指定版本物理行号核对 data/raw.txt 或 data/school.txt 原文及当前归属。"""
+    files = ctx.context.snapshots.files(version)
+    wanted = set(lines)
+    schools = reload_schools(files.school)
+    output = {}
+    if file == "school":
+        for physical, _, text, school in schools:
+            if physical in wanted:
+                output[physical] = f"学校 ID {school.id}\n\n`{text}`"
+    else:
+        records = {
+            i: (text, parse_raw_line(text)) for i, _, text in iter_data_lines(files.raw) if i in wanted
+        }
+        groups = collect_groups({p.name for _, p in records.values()}, files.raw)
+        first = {min(group) for people in groups.values() for group in people}
+        uids = {i: valid for i, valid, _ in iter_data_lines(files.raw) if i in first}
+        for i, (text, parsed) in records.items():
+            uid = next(uids[min(g)] for g in groups[parsed.name] if i in g)
+            output[i] = (
+                f"{parsed.name}（UID {uid}） · {parsed.school.name}（ID {parsed.school.id}）\n\n`{text}`"
+            )
+    return f"## {VERSIONS[version]}\n\n" + "\n\n".join(
+        f"### {file}.txt 第 {i} 行 · {output.get(i, '非数据行或超出范围')}" for i in sorted(wanted)
+    )
+
+
+@repo_tool
+def compare_effects(ctx: RunContextWrapper[QuerySession], before: Version, after: Version) -> str:
+    """比较不同版本的学校信息、奖项归属、选手分组和标识符策略。"""
+    effects = ctx.context.snapshots.compare(before, after)
+    return f"## {VERSIONS[before]} → {VERSIONS[after]}\n\n{effects.describe()}"
+
+
+@repo_tool
+def check_school_groups(
+    ctx: RunContextWrapper[QuerySession], expected_groups: list[list[str]], version: Version = "base"
+) -> str:
+    """核对学校目前的分组。每组填写应属于同一条目的精确校名或别名。"""
+    school_file = ctx.context.snapshots.files(version).school
+    names = [name for group in expected_groups for name in group]
+    matches = {name: set() for name in names}
+    if len(matches) < 2 or len(matches) != len(names) or not all(expected_groups):
+        raise ValueError("请提供至少两个已定位的校名，每个名称只填写一次")
+
+    for _, _, _, school in reload_schools(school_file):
+        for name in matches.keys() & {school.name, *school.aliases}:
+            matches[name].add(school.id)
+    if any(len(ids) != 1 for ids in matches.values()):
+        return f"{VERSIONS[version]} 有名称无法唯一对应学校条目"
+
+    groups = [set().union(*(matches[name] for name in group)) for group in expected_groups]
+    already_correct = all(len(ids) == 1 for ids in groups) and len(set().union(*groups)) == len(groups)
+    details = "\n".join(f"- {name} → 学校 {next(iter(ids))}" for name, ids in matches.items())
+    return ctx.context.school_result(version, "check_school_groups", already_correct, details)
+
+
+@repo_tool
+def check_school_fields(
+    ctx: RunContextWrapper[QuerySession],
+    school_id: int,
+    version: Version = "base",
+    name: str | None = None,
+    province: str | None = None,
+    city: str | None = None,
+    required_aliases: list[str] | None = None,
+    excluded_aliases: list[str] | None = None,
+    exact_aliases: list[str] | None = None,
+) -> str:
+    """核对正式名、地区及必需、排除或完整别名集合。不检查的字段传 null。"""
+    school_file = ctx.context.snapshots.files(version).school
+    row = next((r for r in reload_schools(school_file) if r[3].id == school_id), None)
+    if not row or not row[3].name:
+        return f"{VERSIONS[version]} 学校 {school_id} 不存在或为占位行"
+    physical, _, _, school = row
+    aliases = set(school.aliases)
+    checks = []
+    for label, actual, expected in (
+        ("正式名称", school.name, name),
+        ("省份", school.province, province),
+        ("城市", school.city, city),
+    ):
+        if expected is not None:
+            checks.append((label, actual, expected, actual == expected))
+    for label, expected, ok in (
+        ("必须包含", required_aliases, set(required_aliases or []) <= aliases),
+        ("必须排除", excluded_aliases, aliases.isdisjoint(excluded_aliases or [])),
+        ("全部别名", exact_aliases, aliases == set(exact_aliases or [])),
+    ):
+        if expected or (label == "全部别名" and expected is not None):
+            checks.append((label, "、".join(sorted(aliases)), "、".join(expected), ok))
+    if not checks:
+        raise ValueError("请指定要核对的字段")
+    table = _table(
+        ["字段", "当前值", "期望值", "结果"],
+        [(label, actual, expected, "符合" if ok else "不符") for label, actual, expected, ok in checks],
+    )
+    details = f"学校 {school_id} · 物理行 {physical}\n\n{table}"
+    return ctx.context.school_result(version, "check_school_fields", all(c[-1] for c in checks), details)
+
+
+READONLY_QUERY_TOOLS = [
+    get_oier,
+    find_oiers,
+    get_school,
+    search_schools,
+    get_data_lines,
+    check_school_groups,
+    check_school_fields,
+    compare_effects,
+]

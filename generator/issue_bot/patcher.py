@@ -13,7 +13,8 @@ from issue_bot.models import (
     RawIdentifierEdit,
     SchoolRowEdit,
 )
-from loader import DEFAULT_RAW_FILE, DEFAULT_SCHOOL_FILE, iter_text_lines, reload_schools
+from issue_bot.snapshots import Files
+from loader import iter_text_lines, reload_schools
 from tools import pr_impact, school_check
 import util
 
@@ -118,12 +119,11 @@ def materialize_patch(
     targets: Sequence[CommitTarget],
     repository: str,
     issue_number: int,
-    fallback_title: str | None = None,
-    raw_file: Path = DEFAULT_RAW_FILE,
-    school_file: Path = DEFAULT_SCHOOL_FILE,
+    fallback_title: str | None,
+    base: Files,
 ) -> MaterializedPatch:
-    raw_before = raw_file.read_text(encoding="utf-8")
-    school_before = school_file.read_text(encoding="utf-8")
+    raw_before = base.raw.read_text(encoding="utf-8")
+    school_before = base.school.read_text(encoding="utf-8")
     raw_before_lines = raw_before.splitlines(keepends=True)
     raw_after_lines = _apply_raw_edits(raw_before_lines, raw_edits)
     school_after_lines = _apply_school_edits(school_before.splitlines(keepends=True), school_edits)
@@ -138,29 +138,28 @@ def materialize_patch(
     if not changed_files:
         raise ValueError("最终补丁未产生任何文件变更")
 
-    source_dir = raw_file.parent
+    source_dir = base.raw.parent
     with TemporaryDirectory() as temp:
         candidate = Path(temp)
         (candidate / "raw.txt").write_text(raw_after, encoding="utf-8", newline="")
         (candidate / "school.txt").write_text(school_after, encoding="utf-8", newline="")
         for name in AUX_DATA_FILES:
-            if (src := source_dir / name).exists():
-                (candidate / name).symlink_to(src.resolve())
+            (candidate / name).symlink_to((source_dir / name).resolve())
 
         try:
             before = {}
             if "data/school.txt" in changed_files:
                 school_sim = school_check.simulate_school_table(
                     school_after_lines,
-                    raw_file=raw_file,
-                    school_file=school_file,
+                    raw_file=base.raw,
+                    school_file=base.school,
                     label="candidate/school.txt",
                 )
                 before.update((name, groups) for name, groups, _ in school_sim.group_changes)
             names = {edit.name for edit in raw_edits} | {check.name for check in oier_checks}
             if names:
-                reload_schools(school_file)
-                before.update(school_check.collect_groups(names, raw_file))
+                reload_schools(base.school)
+                before.update(school_check.collect_groups(names, base.raw))
 
             people, _ = pr_impact.load_snapshot(candidate, by_line=True)
             after = {name: set(map(frozenset, people[name])) for name in before}
@@ -169,7 +168,7 @@ def materialize_patch(
                     raise ValueError(f"组合补丁后姓名「{check.name}」分组与期望不一致")
         finally:
             util.load_data(source_dir)
-            reload_schools(school_file)
+            reload_schools(base.school)
 
     group_changes: dict[str, OierGroupChange] = {
         name: {

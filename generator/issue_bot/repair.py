@@ -1,15 +1,16 @@
-from collections.abc import Callable
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-import json
-from pathlib import Path
 import re
-from typing import Annotated, Any, TypedDict
+from dataclasses import dataclass, field
+from itertools import islice
+from pathlib import Path
+from typing import Annotated, Any, Literal, TypedDict
 
-from agents import RunContextWrapper, function_tool
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from agents import RunContextWrapper
+from pydantic import BaseModel, ConfigDict, Field
 
+from issue_bot.classify import ClassificationResult
+from issue_bot.context import current_material, render_issue, render_review
 from issue_bot.models import (
+    SKILL_NAMES,
     CommitTarget,
     IssueBotError,
     IssueSnapshot,
@@ -17,13 +18,13 @@ from issue_bot.models import (
     OierExpectationCheck,
     RawIdentifierEdit,
     RepairSkill,
-    SKILL_NAMES,
     SchoolRowEdit,
 )
-from issue_bot.patcher import materialize_patch
-from issue_bot.runtime import AgentSpec, run_agent
-from issue_bot.workspace import QuerySession, READONLY_QUERY_TOOLS, _REPOSITORY_LOCK
-from loader import DEFAULT_RAW_FILE, DEFAULT_SCHOOL_FILE, iter_data_lines, iter_text_lines, reload_schools
+from issue_bot.patcher import _apply_raw_edits, _apply_school_edits, materialize_patch
+from issue_bot.runtime import run_agent
+from issue_bot.snapshots import VERSIONS, Version, format_groups
+from issue_bot.workspace import READONLY_QUERY_TOOLS, QuerySession, repo_tool
+from loader import iter_data_lines, reload_schools
 from tools import oier_check, school_check
 
 PROMPTS_DIR = Path(__file__).parent / "prompts"
@@ -39,7 +40,7 @@ NO_ISSUE_MESSAGE = "经初步自动化分析发现目前 issue 中提到的问�
 MARKDOWN_ENTITIES = str.maketrans({char: f"&#{ord(char)};" for char in "\\`*_{}[]<>&~|!#"})
 
 PositiveInt = Annotated[int, Field(gt=0)]
-SchoolRow = Annotated[str, Field(min_length=3, max_length=2000, pattern=r"^[^\r\n\x00]+$")]
+SchoolRow = Annotated[str, Field(min_length=2, max_length=2000, pattern=r"^[^\r\n\x00]+$")]
 
 
 class ComparisonEntry(TypedDict):
@@ -54,7 +55,7 @@ class Comparison(TypedDict):
     directions: list[str]
 
 
-@dataclass(frozen=True)
+@dataclass
 class SimulationRecord:
     tool: str
     raw_edits: tuple[RawIdentifierEdit, ...] = ()
@@ -64,40 +65,21 @@ class SimulationRecord:
     candidate_school_lines: tuple[str, ...] | None = None
     school_simulation_id: int | None = None
     comparison: Comparison | None = None
-    already_correct: bool = False
-
-
-@dataclass
-class RepairSession(QuerySession):
-    simulations: dict[int, SimulationRecord] = field(default_factory=dict)
-    raw_file: Path = DEFAULT_RAW_FILE
-    school_file: Path = DEFAULT_SCHOOL_FILE
-
-    def register_simulation(self, record: SimulationRecord) -> int:
-        with _REPOSITORY_LOCK:
-            simulation_id = len(self.simulations) + 1
-            self.simulations[simulation_id] = record
-            return simulation_id
 
 
 class RepairSection(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     skill: RepairSkill
-    simulation_ids: Annotated[list[PositiveInt], Field(max_length=8)]
-    reason: Annotated[str, Field(min_length=1, max_length=500)] | None
-
-    @model_validator(mode="after")
-    def consistent_comparison(self) -> "RepairSection":
-        if bool(self.simulation_ids) == bool(self.reason):
-            raise ValueError("请引用有结论的检查，或说明无法确定处理方案的原因")
-        return self
+    simulation_ids: Annotated[list[PositiveInt], Field(min_length=1, max_length=8)]
 
 
 class RepairPlan(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    sections: Annotated[list[RepairSection], Field(min_length=1, max_length=5)]
+    decision: Literal["keep", "clarify", "apply", "already_correct"]
+    reason: Annotated[str, Field(min_length=1, max_length=500)]
+    sections: Annotated[list[RepairSection], Field(max_length=5)]
 
 
 class GroupConcern(BaseModel):
@@ -115,23 +97,105 @@ class GroupReview(BaseModel):
 
 @dataclass
 class ResolvedRepair:
+    kept: str | None = None
     comparisons: list[tuple[RepairSkill, Comparison]] = field(default_factory=list)
     already_correct: list[RepairSkill] = field(default_factory=list)
     unplanned: dict[RepairSkill, str] = field(default_factory=dict)
     patch: MaterializedPatch | None = None
 
 
-def _record_simulation(
-    session: RepairSession, tool: str, simulate: Callable[..., dict[str, Any]], **arguments: Any
-) -> str:
-    result = session.run_tool(tool, simulate, **arguments)
-    record: SimulationRecord | None = result.pop("_record", None)
-    if record is not None:
-        simulation_id = session.register_simulation(record)
-        result["simulation_id"] = simulation_id
+@dataclass
+class RepairSession(QuerySession):
+    simulations: dict[int, SimulationRecord] = field(default_factory=dict)
+
+    def school_result(self, version, tool, matched, details):
+        text = super().school_result(version, tool, matched, details)
+        if version == "base" and matched:
+            number = len(self.simulations) + 1
+            self.simulations[number] = SimulationRecord(tool=tool)
+            text += f"\n\nsimulation_id={number}"
+        return text
+
+    def record(self, record: SimulationRecord, details: list[str]) -> str:
+        number = len(self.simulations) + 1
+        self.simulations[number] = record
+        base = self.snapshots.files("base")
+        changes = {}
+        source = "主分支"
+        schools = record.candidate_school_lines
+        if record.school_simulation_id:
+            source += f" + 学校模拟 {record.school_simulation_id}"
+            schools = self.simulations[record.school_simulation_id].candidate_school_lines
+        if schools:
+            changes["data/school.txt"] = "".join(schools).encode()
+        if record.raw_edits:
+            lines = base.raw.read_text(encoding="utf-8").splitlines(keepends=True)
+            changes["data/raw.txt"] = "".join(_apply_raw_edits(lines, record.raw_edits)).encode()
+        self.snapshots.candidate(changes, f"simulation-{number}")
+        status = "校验通过" if record.comparison else "已符合期望"
+        parts = [f"## {record.tool} · {source} · {status}", f"当前候选 simulation_id={number}"]
         if record.comparison:
-            result["directions"] = record.comparison["directions"]
-    return json.dumps(result, ensure_ascii=False)
+            parts.append("操作方向　" + "、".join(record.comparison["directions"]))
+            parts.append(
+                "\n".join(
+                    f"- 物理行 {e.physical_line}　{e.before or '空'} → {e.after or '空'}"
+                    for e in (*record.raw_edits, *record.school_edits)
+                )
+            )
+        return "\n\n".join([*parts, *details])
+
+    def resolve_plan(
+        self, plan: RepairPlan, classification: ClassificationResult, issue_number: int, repository: str
+    ) -> ResolvedRepair:
+        skills = classification.skills
+        if sorted(section.skill for section in plan.sections) != sorted(skills):
+            raise ValueError("方案所用技能与分类结果不一致")
+
+        result = ResolvedRepair()
+        selected: dict[int, SimulationRecord] = {}
+        for section in plan.sections:
+            direction, subject = section.skill.split("-", 1)
+            valid_tools = (
+                {"simulate_oier_groups"}
+                if subject == "oier"
+                else {
+                    "simulate_school_changes",
+                    "check_school_fields" if direction == "edit" else "check_school_groups",
+                }
+            )
+            changed = False
+            for number in section.simulation_ids:
+                record = self.simulations.get(number)
+                if not record or record.tool not in valid_tools:
+                    raise ValueError(f"模拟 {number} 不存在或与所选技能不匹配")
+                if record.comparison:
+                    if direction not in record.comparison["directions"]:
+                        result.unplanned[section.skill] = "模拟变更与所选技能的方向不一致"
+                        return result
+                    changed = True
+                    if number not in selected:
+                        result.comparisons.append((section.skill, record.comparison))
+                selected[number] = record
+            if not changed:
+                result.already_correct.append(section.skill)
+
+        records = selected.values()
+        for record in records:
+            if record.school_simulation_id and record.school_simulation_id not in selected:
+                raise ValueError(f"选手模拟引用了未入选的学校模拟 {record.school_simulation_id}")
+
+        if result.comparisons:
+            result.patch = materialize_patch(
+                raw_edits=[edit for r in records for edit in r.raw_edits],
+                school_edits=[edit for r in records for edit in r.school_edits],
+                oier_checks=[r.oier_check for r in records if r.oier_check],
+                targets=[target for r in records for target in r.commit_targets],
+                repository=repository,
+                issue_number=issue_number,
+                fallback_title=classification.title,
+                base=self.snapshots.files("base"),
+            )
+        return result
 
 
 def _operation_directions(
@@ -147,103 +211,21 @@ def _operation_directions(
     return directions
 
 
-def _award_text(row: oier_check.LineRecord) -> str:
-    parsed = row.parsed
-    details = " · ".join(value for value in (parsed.province, parsed.school_name, parsed.grade_name) if value)
-    return f"{parsed.contest.name} {parsed.level}（{details}）" if details else f"{parsed.contest.name} {parsed.level}"
-
-
 def _oier_entries(groups: list[list[oier_check.LineRecord]], affected: set[int]) -> list[ComparisonEntry]:
-    entries: list[ComparisonEntry] = [
-        {"label": group[0].identifier, "items": [_award_text(row) for row in group]}
-        for group in groups
-        if any(row.phys_line in affected for row in group)
-    ]
+    entries = []
+    for group in groups:
+        if not any(row.phys_line in affected for row in group):
+            continue
+        items = []
+        for row in group:
+            p = row.parsed
+            details = " · ".join(filter(None, (p.province, p.school_name, p.grade_name)))
+            items.append(f"{p.contest.name} {p.level}（{details}）")
+        entries.append({"label": group[0].identifier, "items": items})
     return sorted(entries, key=lambda entry: (not entry["label"], entry["label"]))
 
 
-def _simulate_oier_groups(
-    name: str,
-    expected_groups: list[list[int]],
-    split_line: int | None = None,
-    *,
-    raw_file: Path = DEFAULT_RAW_FILE,
-    school_file: Path = DEFAULT_SCHOOL_FILE,
-    candidate_school_lines: tuple[str, ...] | None = None,
-    school_simulation_id: int | None = None,
-) -> dict[str, Any]:
-    if candidate_school_lines is not None:
-        reload_schools(lines=list(candidate_school_lines), label="candidate/school.txt")
-    else:
-        school_check.load_table(school_file)
-    try:
-        records, malformed = oier_check.load_name(name, raw_file)
-        lines = [line for group in expected_groups for line in group]
-        if not records or malformed:
-            raise ValueError("没有可模拟的同名记录，或该姓名存在格式错误")
-        if (
-            not all(expected_groups)
-            or len(lines) != len(records)
-            or set(lines) != {row.phys_line for row in records}
-        ):
-            raise ValueError("期望分组必须恰好包含该姓名的全部物理行，每行只出现一次")
-
-        expected_sets = [frozenset(group) for group in expected_groups]
-        plan = oier_check.plan_oier_groups(records, expected_sets, split_line=split_line)
-        result: dict[str, Any] = {
-            "current_groups": [[row.phys_line for row in group] for group in plan.current_groups],
-            "verified": plan.verified,
-            "changes": plan.changes,
-            "notes": plan.notes,
-        }
-        check = OierExpectationCheck(name=name, expected_groups=tuple(expected_sets))
-        if plan.already_correct:
-            result["already_correct"] = True
-            result["_record"] = SimulationRecord(
-                tool="simulate_oier_groups",
-                oier_check=check,
-                school_simulation_id=school_simulation_id,
-                already_correct=True,
-            )
-            return result
-        if plan.verified and plan.changes:
-            current_sets = [set(group) for group in result["current_groups"]]
-            expected_as_sets = [set(group) for group in expected_sets]
-            affected = plan.changed_lines | {line for line, _, _ in plan.changes}
-            comparison: Comparison = {
-                "target": name,
-                "before": _oier_entries(plan.current_groups, affected),
-                "after": _oier_entries(plan.simulated_groups, affected),
-                "directions": _operation_directions(current_sets, expected_as_sets),
-            }
-            provinces = tuple(
-                dict.fromkeys(
-                    row.parsed.province
-                    for group in plan.current_groups
-                    for row in group
-                    if row.phys_line in affected and row.parsed.province
-                )
-            )
-            raw_edits = tuple(
-                RawIdentifierEdit(physical_line=line, name=name, before=old, after=new)
-                for line, old, new in plan.changes
-            )
-            result["_record"] = SimulationRecord(
-                tool="simulate_oier_groups",
-                raw_edits=raw_edits,
-                oier_check=check,
-                commit_targets=(CommitTarget(kind="oier", label=name, provinces=provinces),),
-                school_simulation_id=school_simulation_id,
-                comparison=comparison,
-                already_correct=False,
-            )
-        return result
-    finally:
-        if candidate_school_lines is not None:
-            school_check.load_table(school_file)
-
-
-@function_tool
+@repo_tool
 def simulate_oier_groups(
     ctx: RunContextWrapper[RepairSession],
     name: str,
@@ -252,55 +234,64 @@ def simulate_oier_groups(
     school_simulation_id: PositiveInt | None = None,
 ) -> str:
     """验证同名记录的期望分组。拆出单条奖项时，split_line 填该记录物理行号，否则填 null。若依赖前置学校模拟，填 school_simulation_id。"""
-    candidate_school_lines: tuple[str, ...] | None = None
-    if school_simulation_id is not None:
-        school_record = ctx.context.simulations.get(school_simulation_id)
-        if school_record is None or school_record.candidate_school_lines is None:
-            return json.dumps(
-                {"error": f"学校模拟 {school_simulation_id} 不存在或未生成候选学校表"},
-                ensure_ascii=False,
-            )
-        candidate_school_lines = school_record.candidate_school_lines
-    return _record_simulation(
-        ctx.context,
-        "simulate_oier_groups",
-        _simulate_oier_groups,
-        name=name,
-        expected_groups=expected_groups,
-        split_line=split_line,
-        raw_file=ctx.context.raw_file,
-        school_file=ctx.context.school_file,
-        candidate_school_lines=candidate_school_lines,
+    session = ctx.context
+    base = session.snapshots.files("base")
+    if school_simulation_id:
+        school = session.simulations.get(school_simulation_id)
+        if not school or not school.school_edits:
+            raise ValueError(f"学校模拟 {school_simulation_id} 不存在或未生成候选学校表")
+        reload_schools(lines=school.candidate_school_lines, label="candidate/school.txt")
+    else:
+        reload_schools(base.school)
+
+    records, malformed = oier_check.load_name(name, base.raw)
+    if not records or malformed:
+        raise ValueError("没有可模拟的同名记录，或该姓名存在格式错误")
+    lines = [line for group in expected_groups for line in group]
+    if not all(expected_groups) or sorted(lines) != sorted(row.phys_line for row in records):
+        raise ValueError("期望分组必须恰好包含该姓名的全部物理行，每行只出现一次")
+
+    expected = tuple(map(frozenset, expected_groups))
+    plan = oier_check.plan_oier_groups(records, expected, split_line=split_line)
+    current = [[row.phys_line for row in group] for group in plan.current_groups]
+    details = [
+        "模拟前分组　" + format_groups(current),
+        "期望分组　" + format_groups(expected_groups),
+        plan.notes,
+    ]
+    if not plan.verified:
+        return "\n\n".join(["## 选手模拟 · 校验未通过", *details])
+
+    record = SimulationRecord(
+        tool="simulate_oier_groups",
+        oier_check=OierExpectationCheck(name, expected),
         school_simulation_id=school_simulation_id,
     )
+    if not plan.already_correct:
+        affected = plan.changed_lines | {line for line, _, _ in plan.changes}
+        record.comparison = {
+            "target": name,
+            "before": _oier_entries(plan.current_groups, affected),
+            "after": _oier_entries(plan.simulated_groups, affected),
+            "directions": _operation_directions(list(map(set, current)), list(map(set, expected_groups))),
+        }
+        provinces = tuple(dict.fromkeys(row.parsed.province for row in records if row.phys_line in affected))
+        record.commit_targets = (CommitTarget("oier", name, provinces),)
+        record.raw_edits = tuple(RawIdentifierEdit(line, name, old, new) for line, old, new in plan.changes)
+    return session.record(record, details)
 
 
-def _find_school_placeholders(
-    limit: int = 10, *, school_file: Path = DEFAULT_SCHOOL_FILE
-) -> dict[str, Any]:
-    lines: list[int] = []
-    for physical, _, text in iter_data_lines(school_file):
-        if text == ",,":
-            lines.append(physical)
-            if len(lines) >= limit:
-                break
-    if not lines:
-        return {"physical_lines": [], "count": 0, "message": "无可用占位行"}
-    return {"physical_lines": lines, "count": len(lines)}
-
-
-@function_tool
+@repo_tool
 def find_school_placeholders(
     ctx: RunContextWrapper[RepairSession],
     limit: Annotated[int, Field(ge=1, le=20)] = 10,
+    version: Version = "base",
 ) -> str:
     """查找可复用的学校占位行（,,），返回最多 limit 个物理行号；无可用占位行时才可在末尾追加。"""
-    return ctx.context.call_tool(
-        "find_school_placeholders",
-        _find_school_placeholders,
-        limit=limit,
-        school_file=ctx.context.school_file,
-    )
+
+    path = ctx.context.snapshots.files(version).school
+    rows = (str(i) for i, _, text in iter_data_lines(path) if text == ",,")
+    return f"{VERSIONS[version]} · 占位物理行　" + ("、".join(islice(rows, limit)) or "无")
 
 
 class SchoolChange(BaseModel):
@@ -309,43 +300,6 @@ class SchoolChange(BaseModel):
     physical_line: PositiveInt
     before: SchoolRow
     after: SchoolRow
-
-
-def _check_school_groups(
-    expected_groups: list[list[str]], *, school_file: Path = DEFAULT_SCHOOL_FILE
-) -> dict[str, Any]:
-    names = [name for group in expected_groups for name in group]
-    matches: dict[str, set[int]] = {name: set() for name in names}
-    if len(matches) < 2 or len(matches) != len(names) or not all(expected_groups):
-        raise ValueError("请提供至少两个已定位的校名，每个名称只填写一次")
-
-    for _, _, _, school in school_check.load_table(school_file):
-        for name in matches.keys() & {school.name, *school.aliases}:
-            matches[name].add(school.id)
-    if any(len(ids) != 1 for ids in matches.values()):
-        return {"already_correct": False, "notes": "有名称无法唯一对应学校条目"}
-
-    groups = [set().union(*(matches[name] for name in group)) for group in expected_groups]
-    already_correct = all(len(ids) == 1 for ids in groups) and len(set().union(*groups)) == len(groups)
-    notes = "当前学校条目已符合期望" if already_correct else "当前学校条目与期望分组不同"
-    result: dict[str, Any] = {"already_correct": already_correct, "notes": notes}
-    if already_correct:
-        result["_record"] = SimulationRecord(tool="check_school_groups", already_correct=True)
-    return result
-
-
-@function_tool
-def check_school_groups(
-    ctx: RunContextWrapper[RepairSession], expected_groups: list[list[str]]
-) -> str:
-    """核对学校目前的分组。每组填写应属于同一条目的精确校名或别名。"""
-    return _record_simulation(
-        ctx.context,
-        "check_school_groups",
-        _check_school_groups,
-        expected_groups=expected_groups,
-        school_file=ctx.context.school_file,
-    )
 
 
 def _school_entries(rows: Any) -> tuple[list[ComparisonEntry], list[set[str]]]:
@@ -363,69 +317,26 @@ def _school_entries(rows: Any) -> tuple[list[ComparisonEntry], list[set[str]]]:
     return entries, names
 
 
-def _school_commit_targets(edits: list[SchoolRowEdit]) -> tuple[CommitTarget, ...]:
-    primary = [edit for edit in edits if edit.before not in (None, ",,") and edit.after != ",,"]
-    candidates = primary or [edit for edit in edits if edit.after != ",,"]
-    targets: list[CommitTarget] = []
-    for edit in candidates:
-        parts = edit.after.split(",")
-        if len(parts) >= 3 and parts[2]:
-            province = parts[0]
-            targets.append(
-                CommitTarget(
-                    kind="school",
-                    label=parts[2],
-                    provinces=(province,) if province else (),
-                )
-            )
-    return tuple(targets)
-
-
-def _simulate_school_changes(
-    changes: list[dict[str, Any]],
-    append_rows: list[str],
-    *,
-    raw_file: Path = DEFAULT_RAW_FILE,
-    school_file: Path = DEFAULT_SCHOOL_FILE,
-) -> dict[str, Any]:
-    with school_file.open(encoding="utf-8", newline="") as source:
-        rows = source.readlines()
-    lines = {change["physical_line"] for change in changes}
-    if len(lines) != len(changes) or not changes:
-        raise ValueError("请提供要改动的物理行，每行只能修改一次")
-    school_edits: list[SchoolRowEdit] = []
-    for change in changes:
-        physical = change["physical_line"]
-        index = physical - 1
-        before, after = change["before"].strip(), change["after"].strip()
-        if not 0 <= index < len(rows) or rows[index].strip() != before:
-            raise ValueError(f"物理行 {physical} 与仓库原文不符")
-        if before == after or any(text.startswith("#") or text.count(",") < 2 for text in (before, after)):
-            raise ValueError(f"物理行 {physical} 的候选改动无效")
-        rows[index] = after + "\n"
-        school_edits.append(SchoolRowEdit(physical_line=physical, before=before, after=after))
-
-    if append_rows:
-        remaining_placeholders = [
-            phys for phys, _, text in iter_text_lines(rows) if text == ",,"
-        ]
-        if remaining_placeholders:
-            raise ValueError(
-                f"仍有可用占位行（如第 {remaining_placeholders[0]} 行），请先用 find_school_placeholders 复用占位行，不要使用 append_rows"
-            )
-        for raw_append in append_rows:
-            append_row = raw_append.strip()
-            if append_row.startswith("#") or append_row.count(",") < 2:
-                raise ValueError("候选追加行格式无效")
-            if rows:
-                rows[-1] = rows[-1].rstrip("\r\n") + "\n"
-            rows.append(append_row + "\n")
-            school_edits.append(SchoolRowEdit(physical_line=len(rows), before=None, after=append_row))
-
-    sim = school_check.simulate_school_table(
-        rows, raw_file=raw_file, school_file=school_file, label="candidate/school.txt"
+@repo_tool
+def simulate_school_changes(
+    ctx: RunContextWrapper[RepairSession],
+    changes: Annotated[list[SchoolChange], Field(min_length=1, max_length=12)],
+    append_rows: Annotated[list[SchoolRow], Field(max_length=8)],
+) -> str:
+    """模拟候选学校表，列出学校归属与选手分组变化。append_rows 仅用于没有可用占位行时，否则传空列表 []。"""
+    base = ctx.context.snapshots.files("base")
+    source = base.school.read_text(encoding="utf-8").splitlines(keepends=True)
+    school_edits = [SchoolRowEdit(c.physical_line, c.before.strip(), c.after.strip()) for c in changes]
+    school_edits.extend(
+        SchoolRowEdit(i, None, row.strip()) for i, row in enumerate(append_rows, len(source) + 1)
     )
-    text = school_check.format_simulation(sim)
+    rows = _apply_school_edits(source, school_edits)
+    sim = school_check.simulate_school_table(rows, raw_file=base.raw, school_file=base.school)
+    targets = []
+    primary = [e for e in school_edits if e.before not in (None, ",,") and e.after != ",,"]
+    for edit in primary or [e for e in school_edits if e.after != ",,"]:
+        province, _, name, *_ = edit.after.split(",")
+        targets.append(CommitTarget(kind="school", label=name, provinces=(province,)))
     school_edits.sort(key=lambda edit: (edit.before in (None, ",,"), edit.physical_line))
     before, before_names = _school_entries(edit.before for edit in school_edits)
     after, after_names = _school_entries(edit.after for edit in school_edits)
@@ -435,41 +346,36 @@ def _simulate_school_changes(
         "after": after,
         "directions": _operation_directions(before_names, after_names, allow_edit=True),
     }
-    return {
-        "verified": True,
-        "changes": [(e.physical_line, e.before, e.after) for e in school_edits],
-        "impact": text[:12000],
-        "output_truncated": len(text) > 12000,
-        "_record": SimulationRecord(
-            tool="simulate_school_changes",
-            school_edits=tuple(school_edits),
-            commit_targets=_school_commit_targets(school_edits),
-            candidate_school_lines=tuple(rows),
-            comparison=comparison,
-            already_correct=False,
-        ),
-    }
-
-
-@function_tool
-def simulate_school_changes(
-    ctx: RunContextWrapper[RepairSession],
-    changes: Annotated[list[SchoolChange], Field(min_length=1, max_length=12)],
-    append_rows: Annotated[list[SchoolRow], Field(max_length=8)] = [],
-) -> str:
-    """模拟候选学校表，列出学校归属与选手分组变化。append_rows 仅用于没有可用占位行时，否则传空列表 []。"""
-    return _record_simulation(
-        ctx.context,
-        "simulate_school_changes",
-        _simulate_school_changes,
-        changes=[change.model_dump() for change in changes],
-        append_rows=list(append_rows),
-        raw_file=ctx.context.raw_file,
-        school_file=ctx.context.school_file,
+    if "edit" not in comparison["directions"] and any(
+        e.before
+        and e.before != ",,"
+        and e.after != ",,"
+        and e.before.split(",")[:3] != e.after.split(",")[:3]
+        for e in school_edits
+    ):
+        comparison["directions"].append("edit")
+    record = SimulationRecord(
+        tool="simulate_school_changes",
+        school_edits=tuple(school_edits),
+        commit_targets=tuple(targets),
+        candidate_school_lines=tuple(rows),
+        comparison=comparison,
     )
+    impact = school_check.format_simulation(sim)
+    if len(impact) > 12000:
+        impact = impact[:12000] + "\n影响摘要已截断，可调用 compare_effects 核对。"
+    return ctx.context.record(record, [impact])
 
 
-def repair_agent_config(skills: list[RepairSkill]) -> tuple[str, list[Any]]:
+def run_repair(
+    issue: IssueSnapshot,
+    queries: QuerySession,
+    classification: ClassificationResult,
+    repository: str,
+) -> ResolvedRepair:
+    skills = classification.skills
+    snapshots = queries.snapshots
+    session = RepairSession(snapshots, queries.cache)
     instructions = [REPAIR_BASE_PROMPT.strip()]
     tools: list[Any] = list(READONLY_QUERY_TOOLS)
     if any(skill.endswith("-oier") for skill in skills):
@@ -477,172 +383,73 @@ def repair_agent_config(skills: list[RepairSkill]) -> tuple[str, list[Any]]:
         tools.append(simulate_oier_groups)
     if any(skill.endswith("-school") for skill in skills):
         instructions.append(REPAIR_SCHOOL_PROMPT.strip())
-        tools.extend((check_school_groups, find_school_placeholders, simulate_school_changes))
-    return "\n\n".join(instructions), tools
-
-
-def _select_section_records(
-    section: RepairSection, simulations: dict[int, SimulationRecord]
-) -> tuple[list[tuple[int, SimulationRecord]], bool]:
-    direction, subject = section.skill.split("-", 1)
-    tools = (
-        {"simulate_oier_groups"}
-        if subject == "oier"
-        else {"check_school_groups", "simulate_school_changes"}
-    )
-    selected: list[tuple[int, SimulationRecord]] = []
-    already_correct = bool(section.simulation_ids)
-    for number in dict.fromkeys(section.simulation_ids):
-        record = simulations.get(number)
-        if record is None:
-            raise ValueError(f"模拟 {number} 不存在")
-        if record.tool not in tools:
-            raise ValueError(f"检查 {number} 与所选技能不匹配")
-        if record.already_correct:
-            selected.append((number, record))
-            continue
-        already_correct = False
-        if not record.comparison:
-            raise ValueError(f"检查 {number} 未得出结论")
-        if direction not in record.comparison["directions"]:
-            continue
-        selected.append((number, record))
-    return selected, already_correct
-
-
-def resolve_plan(
-    plan: RepairPlan,
-    skills: list[RepairSkill],
-    simulations: dict[int, SimulationRecord],
-    *,
-    repository: str = "OIerDb-ng/OIerDb",
-    issue_number: int = 0,
-    fallback_title: str | None = None,
-    raw_file: Path = DEFAULT_RAW_FILE,
-    school_file: Path = DEFAULT_SCHOOL_FILE,
-) -> ResolvedRepair:
-    if sorted(section.skill for section in plan.sections) != sorted(skills):
-        raise ValueError("方案所用技能与分类结果不一致")
-
-    result = ResolvedRepair()
-    seen_comparison_ids: set[int] = set()
-    selected_ids: set[int] = set()
-    raw_edits: list[RawIdentifierEdit] = []
-    school_edits: list[SchoolRowEdit] = []
-    oier_checks: list[OierExpectationCheck] = []
-    commit_targets: list[CommitTarget] = []
-    required_school_sim_ids: set[int] = set()
-
-    raw_line_map: dict[int, RawIdentifierEdit] = {}
-    school_line_map: dict[int, SchoolRowEdit] = {}
-
-    for section in plan.sections:
-        records, already_correct = _select_section_records(section, simulations)
-        effective_comparisons = [
-            (sim_id, rec) for sim_id, rec in records if not rec.already_correct and rec.comparison
-        ]
-        if effective_comparisons:
-            for sim_id, rec in effective_comparisons:
-                selected_ids.add(sim_id)
-                if rec.school_simulation_id is not None:
-                    required_school_sim_ids.add(rec.school_simulation_id)
-                for edit in rec.raw_edits:
-                    if raw_line_map.setdefault(edit.physical_line, edit) != edit:
-                        raise ValueError("拟议修改中的模拟对同一选手行给出了不同建议")
-                for edit in rec.school_edits:
-                    if edit.before is not None:
-                        if school_line_map.setdefault(edit.physical_line, edit) != edit:
-                            raise ValueError("拟议修改中的模拟对同一学校行给出了不同建议")
-                if sim_id not in seen_comparison_ids:
-                    seen_comparison_ids.add(sim_id)
-                    assert rec.comparison is not None
-                    result.comparisons.append((section.skill, rec.comparison))
-                    raw_edits.extend(rec.raw_edits)
-                    school_edits.extend(rec.school_edits)
-                    if rec.oier_check is not None:
-                        oier_checks.append(rec.oier_check)
-                    commit_targets.extend(rec.commit_targets)
-        elif already_correct:
-            result.already_correct.append(section.skill)
-            for sim_id, rec in records:
-                selected_ids.add(sim_id)
-                if rec.school_simulation_id is not None:
-                    required_school_sim_ids.add(rec.school_simulation_id)
-                if rec.oier_check is not None:
-                    oier_checks.append(rec.oier_check)
-        else:
-            result.unplanned[section.skill] = section.reason or "模拟变更与所选技能的方向不一致"
-
-    missing_school_deps = required_school_sim_ids - selected_ids
-    if missing_school_deps:
-        raise ValueError(f"选手模拟引用了未入选最终方案的学校模拟：{sorted(missing_school_deps)}")
-
-    if not result.unplanned and (raw_edits or school_edits):
-        result.patch = materialize_patch(
-            raw_edits=raw_edits,
-            school_edits=school_edits,
-            oier_checks=oier_checks,
-            targets=commit_targets,
-            repository=repository,
-            issue_number=issue_number,
-            fallback_title=fallback_title,
-            raw_file=raw_file,
-            school_file=school_file,
-        )
-
-    return result
-
-
-def run_repair(
-    api_key: str,
-    issue: IssueSnapshot,
-    session: RepairSession,
-    skills: list[RepairSkill],
-    *,
-    repository: str = "OIerDb-ng/OIerDb",
-    fallback_title: str | None = None,
-) -> ResolvedRepair:
-    instructions, tools = repair_agent_config(skills)
-    spec = AgentSpec[RepairSession, RepairPlan](
+        tools.extend((find_school_placeholders, simulate_school_changes))
+    plan = run_agent(
         name="OIerDb issue repair plan",
         label="修复方案",
         header_title="OIerDb Issue Repair",
-        instructions=instructions,
+        instructions="\n\n".join(instructions),
         output_type=RepairPlan,
         tools=tools,
-        append_comment_guard=True,
+        payload=render_issue(issue, skills),
+        context=session,
+        images=issue.images,
     )
-    payload = {"issue": issue.to_agent_payload(), "skills": skills, "warnings": session.warnings}
-    plan = run_agent(api_key, spec, payload, session, images=issue.images)
-    try:
-        repair = resolve_plan(
-            plan,
-            skills,
-            session.simulations,
-            repository=repository,
-            issue_number=issue.number,
-            fallback_title=fallback_title,
-            raw_file=session.raw_file,
-            school_file=session.school_file,
-        )
-    except ValueError as error:
-        raise IssueBotError(str(error)) from None
+    if plan.decision == "keep":
+        return ResolvedRepair(kept=plan.reason)
+    if plan.decision == "clarify":
+        return ResolvedRepair(unplanned={s: plan.reason for s in skills})
+    if plan.decision == "apply" or issue.linked_pr:
+        if classification.update_basis == "insufficient":
+            return ResolvedRepair(kept="本次反馈不足以修改分支")
+        if issue.linked_pr or classification.update_basis == "explicit_request":
+            evidence = classification.evidence.strip()
+            if not evidence or evidence not in current_material(issue):
+                return ResolvedRepair(kept="本次反馈未包含引用的修改依据")
 
-    if repair.patch and repair.patch.group_changes:
-        review_spec = AgentSpec[None, GroupReview](
-            name="OIerDb grouping review",
-            label="选手分组复核",
-            header_title="OIerDb Grouping Review",
-            instructions=REVIEW_GROUPS_PROMPT,
-            output_type=GroupReview,
-            append_comment_guard=True,
-        )
-        payload["group_changes"] = repair.patch.group_changes
-        payload["school_changes"] = [entry for skill, entry in repair.comparisons if skill.endswith("-school")]
-        review = run_agent(api_key, review_spec, payload, images=issue.images)
-        if review.concerns:
-            repair.unplanned = {item.skill: item.reason for item in review.concerns}
-            repair.patch = None
+    repair = session.resolve_plan(plan, classification, issue.number, repository)
+    if repair.unplanned:
+        return repair
+    if plan.decision == "already_correct":
+        if repair.patch or set(repair.already_correct) != set(skills):
+            raise ValueError("主分支尚未通过全部核对，不能关闭 PR")
+        if issue.linked_pr and not snapshots.compare("base", "pr").equivalent:
+            return ResolvedRepair(kept="已有 PR 还包含主分支未覆盖的修改，保留分支")
+        return repair
+    if not repair.patch:
+        return ResolvedRepair(kept="未得到可应用的修改")
+    snapshots.candidate(repair.patch.changed_files, "final")
+    candidate = snapshots.compare("base", "candidate")
+    if candidate.equivalent:
+        return ResolvedRepair(kept="候选修改没有改变主分支的实际效果")
+    if issue.linked_pr:
+        if snapshots.compare("pr", "candidate").equivalent:
+            return ResolvedRepair(kept="候选修改与已有 PR 效果相同")
+        prior = snapshots.compare("base", "pr")
+        missing_names = prior.groups.keys() - candidate.groups.keys()
+        missing_schools = prior.schools.keys() - candidate.schools.keys()
+        if missing_names or missing_schools:
+            targets = sorted(missing_names) + [f"学校 {n}" for n in sorted(missing_schools)]
+            return ResolvedRepair(
+                unplanned={skills[0]: "请确认是否撤回原方案中的修改：" + "、".join(targets)}
+            )
+
+    review = run_agent(
+        name="OIerDb grouping review",
+        label="修复复核",
+        header_title="OIerDb Grouping Review",
+        instructions=REVIEW_GROUPS_PROMPT,
+        output_type=GroupReview,
+        tools=READONLY_QUERY_TOOLS,
+        payload=render_review(issue, skills, snapshots, repair.patch),
+        context=queries,
+        images=issue.images,
+    )
+    if review.concerns:
+        if any(item.skill not in skills or not item.reason.strip() for item in review.concerns):
+            raise IssueBotError("复核结果与所选技能不一致")
+        repair.unplanned = {item.skill: item.reason for item in review.concerns}
+        repair.patch = None
     return repair
 
 
@@ -658,14 +465,6 @@ def _format_entries(entries: list[ComparisonEntry]) -> str:
     return "\n".join(lines)
 
 
-def _direction_label(skill: RepairSkill) -> str:
-    if skill.startswith("merge-"):
-        return "合并"
-    if skill.startswith("split-"):
-        return "拆分"
-    return "更正"
-
-
 def _render_comparisons(comparisons: list[tuple[RepairSkill, Comparison]]) -> list[str]:
     parts: list[str] = []
     for skill, comparison in comparisons:
@@ -675,13 +474,12 @@ def _render_comparisons(comparisons: list[tuple[RepairSkill, Comparison]]) -> li
             parts.append(f"**{title}**")
         before, after = comparison["before"], comparison["after"]
         current = "当前为单一条目：" if len(before) == 1 else f"当前为 {len(before)} 个条目："
-        direction = _direction_label(skill)
+        direction = SKILL_NAMES[skill][:2]
         parts.extend((current, _format_entries(before), f"应作如下{direction}：", _format_entries(after)))
     return parts
 
 
 def _render_footer(commit: str, repository: str, *, extra_note: str | None = None) -> list[str]:
-    generated_at = datetime.now(timezone(timedelta(hours=8))).isoformat(sep=" ", timespec="seconds")
     footer_lines = ["<sub>此内容由 AI 生成，采纳或合并前请检查准确性。</sub>"]
     if extra_note:
         footer_lines.append(f"<sub>{extra_note}</sub>")
@@ -689,7 +487,6 @@ def _render_footer(commit: str, repository: str, *, extra_note: str | None = Non
         footer_lines.append(
             f"<sub>基于 [`{commit[:7]}`](https://github.com/{repository}/tree/{commit}) 时的仓库生成。</sub>"
         )
-    footer_lines.append(f"<sub>最后更新于：{generated_at}</sub>")
     return ["<hr />", "<br />".join(footer_lines)]
 
 
@@ -698,6 +495,7 @@ def format_pr_body(
     comparisons: list[tuple[RepairSkill, Comparison]],
     commit: str,
     repository: str,
+    event_keys: list[str],
 ) -> str:
     marker = ISSUE_PR_MARKER_TEMPLATE.format(number=issue_number)
     parts = [
@@ -711,6 +509,8 @@ def format_pr_body(
             extra_note="如需调整方案，可直接在本 PR 或原 Issue 下留言 / 提交 Review，机器人会自动重新核对并更新此 PR。",
         ),
     ]
+    if event_keys:
+        parts.append(f"<!-- oierdb-applied: {' '.join(event_keys)} -->")
     body = "\n\n".join(parts)
     if len(body) > 60000:
         raise IssueBotError("PR 正文超出长度限制")
@@ -738,12 +538,9 @@ def format_repair_comment(
             parts.extend(("**预期处理前后对比**", *_render_comparisons(comparisons)))
     elif unplanned:
         lines = [
-            f"- **{SKILL_NAMES[skill]}**：{_markdown_text(reason)}"
-            for skill, reason in unplanned.items()
+            f"- **{SKILL_NAMES[skill]}**：{_markdown_text(reason)}" for skill, reason in unplanned.items()
         ]
-        parts.append(
-            "**暂未能自动创建或更新修复 PR，需要补充或确认以下信息：**\n\n" + "\n".join(lines)
-        )
+        parts.append("**暂未能自动创建或更新修复 PR，需要补充或确认以下信息：**\n\n" + "\n".join(lines))
         if pr_number and pr_url:
             parts.append(f"现有 PR [#{pr_number}]({pr_url}) 分支已保持原样，未作覆盖。")
     elif comparisons:
@@ -751,7 +548,7 @@ def format_repair_comment(
     elif already_correct:
         parts.append(NO_ISSUE_MESSAGE)
 
-    parts.extend(_render_footer(commit, repository))
+    parts.extend(_render_footer("" if unplanned else commit, repository))
     body = "\n\n".join(parts)
     if len(body) > 60000:
         raise IssueBotError("修复方案超出评论长度限制")
@@ -771,10 +568,7 @@ def format_pr_feedback_comment(
         )
     if not unplanned:
         return None
-    lines = [
-        f"- **{SKILL_NAMES[skill]}**：{_markdown_text(reason)}"
-        for skill, reason in unplanned.items()
-    ]
+    lines = [f"- **{SKILL_NAMES[skill]}**：{_markdown_text(reason)}" for skill, reason in unplanned.items()]
     return (
         f"{PR_FEEDBACK_MARKER}\n\n"
         "**根据最新讨论暂无法自动更新本 PR，分支已保持原样，请确认以下问题：**\n\n"

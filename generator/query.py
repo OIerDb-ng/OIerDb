@@ -72,6 +72,7 @@ def _record_info(physical, valid, parsed, fallback):
         "contest": parsed.contest.name,
         "year": parsed.contest.year,
         "grade": parsed.grade_name,
+        "gender": parsed.gender_name,
         "province": parsed.province,
         "award": parsed.level,
         "score": parsed.score,
@@ -96,11 +97,16 @@ def _record_info(physical, valid, parsed, fallback):
     }
 
 
-def lookup_oiers(uids=(), names=(), *, raw_file=DEFAULT_RAW_FILE, school_file=DEFAULT_SCHOOL_FILE, limit=100):
+def lookup_oiers(
+    uids=(), names=(), *, raw_file=DEFAULT_RAW_FILE, school_file=DEFAULT_SCHOOL_FILE, limit=100, offset=0
+):
     """按 UID 或完整姓名查询，保留全部同名分组。"""
     uids, names = list(dict.fromkeys(uids)), list(dict.fromkeys(names))
-    if any(isinstance(uid, bool) or not isinstance(uid, int) or uid < 1 for uid in uids) or limit < 0:
-        raise ValueError("UID 必须为正整数，limit 必须非负")
+    if (
+        any(isinstance(uid, bool) or not isinstance(uid, int) or uid < 1 for uid in uids)
+        or min(limit, offset) < 0
+    ):
+        raise ValueError("UID 必须为正整数，limit 和 offset 必须非负")
     reload_schools(school_file)
     source = _source(raw_file, school_file)
     target_names = set(names)
@@ -135,8 +141,8 @@ def lookup_oiers(uids=(), names=(), *, raw_file=DEFAULT_RAW_FILE, school_file=DE
                 "schools": sorted({row[2].school_name for row in group_rows}),
                 "estimated_enrollment_year": OIer.enrollment_year(group),
                 "record_count": len(group_rows),
-                "records_truncated": len(group_rows) > limit,
-                "records": [_record_info(*row) for row in group_rows[:limit]],
+                "records_truncated": len(group_rows) > offset + limit,
+                "records": [_record_info(*row) for row in group_rows[offset : offset + limit]],
             }
     requests = []
     selected = set()
@@ -166,12 +172,22 @@ def lookup_oiers(uids=(), names=(), *, raw_file=DEFAULT_RAW_FILE, school_file=DE
 
 
 def lookup_schools(
-    ids=(), names=(), province=None, *, raw_file=DEFAULT_RAW_FILE, school_file=DEFAULT_SCHOOL_FILE, limit=20
+    ids=(),
+    names=(),
+    province=None,
+    *,
+    raw_file=DEFAULT_RAW_FILE,
+    school_file=DEFAULT_SCHOOL_FILE,
+    limit=20,
+    offset=0,
 ):
     """按学校 ID、正式名或别名精确查询。"""
     ids, names = list(dict.fromkeys(ids)), list(dict.fromkeys(names))
-    if any(isinstance(sid, bool) or not isinstance(sid, int) or sid < 0 for sid in ids) or limit < 0:
-        raise ValueError("学校 ID 和 limit 必须为非负整数")
+    if (
+        any(isinstance(sid, bool) or not isinstance(sid, int) or sid < 0 for sid in ids)
+        or min(limit, offset) < 0
+    ):
+        raise ValueError("学校 ID、limit 和 offset 必须为非负整数")
     rows = reload_schools(school_file)
     source = _source(raw_file, school_file)
     profiles = {}
@@ -221,11 +237,11 @@ def lookup_schools(
         profile["record_count"] += 1
         counts[parsed.school.id][(parsed.school_name, parsed.province)] += 1
         members[parsed.school.id].add(parsed.name)
-        if len(profile["records"]) < limit:
+        if offset < profile["record_count"] <= offset + limit:
             profile["records"].append(_record_info(physical, valid, parsed, fallback))
     for sid in selected:
         profile = profiles[sid]
-        profile["records_truncated"] = profile["record_count"] > limit
+        profile["records_truncated"] = profile["record_count"] > offset + limit
         profile["member_count"] = len(members[sid])
         profile["record_counts"] = [
             {"original_school_name": name, "province": prov, "count": count}
@@ -235,11 +251,11 @@ def lookup_schools(
 
 
 def search_schools(
-    keyword, province=None, *, raw_file=DEFAULT_RAW_FILE, school_file=DEFAULT_SCHOOL_FILE, limit=20
+    keyword, province=None, *, raw_file=DEFAULT_RAW_FILE, school_file=DEFAULT_SCHOOL_FILE, limit=20, offset=0
 ):
     """按校名或别名片段搜索。"""
-    if not keyword.strip() or not 1 <= limit <= 100:
-        raise ValueError("请输入学校名称片段，limit 必须在 1 到 100 之间")
+    if not keyword.strip() or not 1 <= limit <= 100 or offset < 0:
+        raise ValueError("请输入学校名称片段，limit 必须在 1 到 100 之间，offset 必须非负")
     rows = reload_schools(school_file)
     matches = [
         {
@@ -256,7 +272,7 @@ def search_schools(
     ]
     return {
         "source": _source(raw_file, school_file),
-        "matches": matches[:limit],
+        "matches": matches[offset : offset + limit],
         "match_count": len(matches),
-        "matches_truncated": len(matches) > limit,
+        "matches_truncated": len(matches) > offset + limit,
     }

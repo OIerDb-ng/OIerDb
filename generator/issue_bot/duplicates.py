@@ -1,5 +1,6 @@
 from collections import Counter
 from collections.abc import Iterable
+import json
 from math import fsum
 from pathlib import Path
 import re
@@ -8,7 +9,7 @@ import unicodedata
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from issue_bot.runtime import AgentSpec, run_agent
+from issue_bot.runtime import run_agent
 from issue_bot.models import IssueBotError, IssueSummary
 
 DUPLICATES_PROMPT = (Path(__file__).parent / "prompts" / "duplicates.md").read_text(encoding="utf-8")
@@ -82,21 +83,19 @@ def select_candidates(raw_issues: Iterable[dict[str, Any]], issue: IssueSummary)
 
 
 def run_duplicate_check(
-    api_key: str,
     issue: IssueSummary,
     candidates: list[IssueSummary],
 ) -> list[int]:
-    spec = AgentSpec[None, DuplicateResult](
+    result = run_agent(
         name="OIerDb issue duplicate check",
         label="查重",
         header_title="OIerDb Issue Duplicates",
         instructions=DUPLICATES_PROMPT,
         output_type=DuplicateResult,
         tools=[],
-        append_comment_guard=False,
+        payload=json.dumps({"issue": issue, "candidates": candidates}, ensure_ascii=False),
+        context=None,
     )
-    payload = {"issue": issue, "candidates": candidates}
-    result = run_agent(api_key, spec, payload, None)
     numbers = set(result.duplicate_numbers)
     if numbers - {candidate["number"] for candidate in candidates}:
         raise IssueBotError("查重 Agent 返回了候选范围之外的 issue 编号")

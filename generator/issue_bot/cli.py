@@ -2,11 +2,13 @@ import argparse
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from github.Issue import Issue
 from github.PullRequest import PullRequest
 
+import util
 from issue_bot.classify import run_classification
 from issue_bot.duplicates import (
     DUPLICATES_COMMENT_MARKER,
@@ -16,96 +18,41 @@ from issue_bot.duplicates import (
     run_duplicate_check,
     select_candidates,
 )
+from issue_bot.events import Trigger, applied_events, trigger_from_event
 from issue_bot.git_ops import (
     BranchState,
+    check_remote_heads,
     delete_remote_branch,
     fetch_branch_state,
     issue_branch_name,
-    read_branch_patch,
+    locate_review_line,
+    prepare_snapshots,
     sync_patch_branch,
 )
 from issue_bot.github_gateway import (
     EXPECTED_WORKFLOW_ERRORS,
     GitHubGateway,
+    collect_images,
     error_summary,
     extract_linked_issue_number,
     fetch_issue_snapshot,
     is_bot_actor,
-    require_api_key,
-    require_github_token,
     skip_issue_reason,
 )
-from issue_bot.models import IssueBotError, IssueSnapshot, RepairSkill
+from issue_bot.models import IssueBotError, IssueSnapshot
 from issue_bot.repair import (
     PR_FEEDBACK_MARKER,
     REPAIR_COMMENT_MARKER,
-    RepairSession,
+    ResolvedRepair,
     format_pr_body,
     format_pr_feedback_comment,
     format_repair_comment,
     run_repair,
 )
 from issue_bot.runtime import log_progress
-from issue_bot.workspace import QuerySession, REPO_ROOT, RepoQueryCache, current_commit_sha
-
-
-def _load_github_event() -> dict[str, Any]:
-    if event_path := os.environ.get("GITHUB_EVENT_PATH"):
-        return json.loads(Path(event_path).read_text(encoding="utf-8"))
-    return {}
-
-
-def _resolve_triage_target(
-    explicit: int | None,
-    event_name: str,
-    event: dict[str, Any],
-) -> tuple[int | None, str | None]:
-    if explicit is not None:
-        if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < 1:
-            raise IssueBotError("issue 编号必须为正整数")
-        return explicit, None
-
-    if event_name == "issues":
-        if event.get("action") not in {"opened", "edited", "reopened"} or is_bot_actor(event.get("sender")):
-            return None, "跳过非预期的 issues 事件。"
-        number = (event.get("issue") or {}).get("number")
-    elif event_name == "issue_comment":
-        if (
-            event.get("action") not in {"created", "edited"}
-            or is_bot_actor(event.get("sender"))
-            or is_bot_actor((event.get("comment") or {}).get("user"))
-        ):
-            return None, "跳过非预期的评论事件。"
-        issue_data = event.get("issue") or {}
-        if "pull_request" in issue_data:
-            linked = extract_linked_issue_number(issue_data.get("body"))
-            return (linked, None) if linked else (None, "跳过非机器人管理的 PR 评论。")
-        number = issue_data.get("number")
-    elif event_name == "pull_request_review":
-        review = event.get("review") or {}
-        if (
-            event.get("action") != "submitted"
-            or is_bot_actor(event.get("sender"))
-            or is_bot_actor(review.get("user"))
-        ):
-            return None, "跳过非预期的 Review 事件。"
-        if (review.get("state") or "").lower() == "approved" and not (review.get("body") or "").strip():
-            return None, "跳过无正文说明的 Approved Review。"
-        linked = extract_linked_issue_number((event.get("pull_request") or {}).get("body"))
-        return (linked, None) if linked else (None, "跳过非机器人管理的 PR Review。")
-    else:
-        number = (event.get("issue") or {}).get("number")
-
-    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
-        raise IssueBotError("必须通过参数或 GITHUB_EVENT_PATH 提供正整数 issue 编号")
-    return number, None
-
-
-def _resolve_issue_number(explicit: int | None, event: dict[str, Any]) -> int:
-    number = explicit if explicit is not None else event.get("issue", {}).get("number")
-    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
-        raise IssueBotError("必须通过参数或 GITHUB_EVENT_PATH 提供正整数 issue 编号")
-    return number
+from issue_bot.snapshots import Snapshots
+from issue_bot.workspace import QuerySession
+from loader import reload_schools
 
 
 def _emit_summary(heading: str, report: dict[str, Any], markdown_lines: list[str]) -> None:
@@ -167,185 +114,203 @@ def _format_duplicates_markdown(report: dict[str, Any]) -> list[str]:
 def _sync_repair_result(
     gateway: GitHubGateway,
     issue: Issue,
-    api_key: str,
     snapshot: IssueSnapshot,
-    skills: list[RepairSkill],
-    *,
-    cache: RepoQueryCache,
-    fallback_title: str | None,
+    plan: ResolvedRepair,
     linked_pr: PullRequest | None,
     branch_state: BranchState,
 ) -> dict[str, Any]:
-    session = RepairSession(warnings=snapshot.warnings.copy(), cache=cache)
-    try:
-        plan = run_repair(
-            api_key,
-            snapshot,
-            session,
-            skills,
-            repository=gateway.repository_name,
-            fallback_title=fallback_title,
-        )
-        base_commit = branch_state.base_sha or current_commit_sha()
+    if plan.kept:
+        return {"status": "kept", "summary": plan.kept}
+    base_commit = branch_state.base_sha
+    fresh = fetch_issue_snapshot(
+        gateway.repository.get_issue(issue.number),
+        linked_pr=gateway.find_open_issue_pr(issue.number),
+    )
+    if fresh.revision != snapshot.revision:
+        return {"status": "kept", "summary": "处理期间报告或讨论已变化，保留现有方案。"}
 
-        if plan.patch is not None and not plan.unplanned:
-            if branch_state.has_human_commits:
-                log_progress("检测到分支存在人工提交，跳过重写分支")
-                result: dict[str, Any] = {"status": "skipped_human_commits", "summary": "PR 分支包含人工提交，未自动覆盖。"}
-                if linked_pr is not None:
-                    gateway.sync_comment(linked_pr.number, format_pr_feedback_comment(human_commits=True), PR_FEEDBACK_MARKER)
-                    result.update(pr_number=linked_pr.number, pr_url=linked_pr.html_url)
-            else:
-                push = sync_patch_branch(
-                    REPO_ROOT,
-                    branch_state,
-                    plan.patch,
-                    gateway.bot_git_author(),
-                    pr_mergeable=linked_pr.mergeable if linked_pr is not None else None,
+    if plan.patch:
+        keys = applied_events(linked_pr.body) if linked_pr else []
+        if snapshot.trigger:
+            keys.append(snapshot.trigger.key)
+        pr_body = format_pr_body(issue.number, plan.comparisons, base_commit, gateway.repository_name, keys)
+        push = sync_patch_branch(
+            branch_state,
+            plan.patch,
+            gateway.bot_git_author(),
+            token=gateway.git_token,
+        )
+        if push.status == "unchanged" and linked_pr:
+            return {"status": "kept", "summary": "补丁无变化。"}
+        pr = gateway.upsert_pull_request(
+            branch=push.branch,
+            base_branch=branch_state.base_branch,
+            title=plan.patch.commit_title,
+            body=pr_body,
+            existing_pr=linked_pr,
+        )
+        gateway.sync_comment(pr["pr_number"], None, PR_FEEDBACK_MARKER)
+        issue_body = format_repair_comment(
+            plan.comparisons,
+            push.base_sha,
+            gateway.repository_name,
+            pr_number=pr["pr_number"],
+            pr_url=pr["pr_url"],
+        )
+        comment = gateway.sync_comment(issue, issue_body, REPAIR_COMMENT_MARKER)
+        result = {
+            "status": pr["status"],
+            "push_status": push.status,
+            "branch": push.branch,
+            "commit_sha": push.commit_sha,
+            "pr_number": pr["pr_number"],
+            "pr_url": pr["pr_url"],
+            "comment_url": comment.get("comment_url"),
+        }
+    elif plan.unplanned:
+        issue_body = format_repair_comment(
+            plan.comparisons,
+            base_commit,
+            gateway.repository_name,
+            unplanned=plan.unplanned,
+            pr_number=linked_pr.number if linked_pr is not None else None,
+            pr_url=linked_pr.html_url if linked_pr is not None else None,
+        )
+        result = gateway.sync_comment(issue, issue_body, REPAIR_COMMENT_MARKER)
+        result["status"] = "needs_clarification"
+        if linked_pr is not None:
+            gateway.sync_comment(
+                linked_pr.number, format_pr_feedback_comment(unplanned=plan.unplanned), PR_FEEDBACK_MARKER
+            )
+            result.update(pr_number=linked_pr.number, pr_url=linked_pr.html_url)
+    elif plan.already_correct:
+        check_remote_heads(branch_state, gateway.git_token)
+        issue_body = format_repair_comment([], base_commit, gateway.repository_name, already_correct=True)
+        result = gateway.sync_comment(issue, issue_body, REPAIR_COMMENT_MARKER)
+        result["status"] = "already_correct"
+        if linked_pr is not None:
+            result["closed_pr"] = gateway.close_pull_request(
+                linked_pr.number,
+                "经最新主分支自动化核对，本 issue 提及的问题已不存在，自动关闭此过时 PR。",
+            )
+            if branch_state.remote_head_sha:
+                delete_remote_branch(
+                    branch_state.pr_branch,
+                    branch_state.remote_head_sha,
                     token=gateway.git_token,
                 )
-                pr_body = format_pr_body(issue.number, plan.comparisons, push.base_sha, gateway.repository_name)
-                pr = gateway.upsert_pull_request(
-                    branch=push.branch,
-                    base_branch=branch_state.base_branch,
-                    title=plan.patch.commit_title,
-                    body=pr_body,
-                    existing_pr=linked_pr,
-                )
-                gateway.sync_comment(pr["pr_number"], None, PR_FEEDBACK_MARKER)
-                issue_body = format_repair_comment(
-                    plan.comparisons,
-                    push.base_sha,
-                    gateway.repository_name,
-                    pr_number=pr["pr_number"],
-                    pr_url=pr["pr_url"],
-                )
-                comment = gateway.sync_comment(issue, issue_body, REPAIR_COMMENT_MARKER)
-                result = {
-                    "status": pr["status"],
-                    "push_status": push.status,
-                    "branch": push.branch,
-                    "commit_sha": push.commit_sha,
-                    "pr_number": pr["pr_number"],
-                    "pr_url": pr["pr_url"],
-                    "comment_url": comment.get("comment_url"),
-                }
-        elif plan.unplanned:
-            issue_body = format_repair_comment(
-                plan.comparisons,
-                base_commit,
-                gateway.repository_name,
-                unplanned=plan.unplanned,
-                pr_number=linked_pr.number if linked_pr is not None else None,
-                pr_url=linked_pr.html_url if linked_pr is not None else None,
-            )
-            result = gateway.sync_comment(issue, issue_body, REPAIR_COMMENT_MARKER)
-            result["status"] = "needs_clarification"
-            if linked_pr is not None:
-                gateway.sync_comment(linked_pr.number, format_pr_feedback_comment(unplanned=plan.unplanned), PR_FEEDBACK_MARKER)
-                result.update(pr_number=linked_pr.number, pr_url=linked_pr.html_url)
-        elif plan.already_correct:
-            issue_body = format_repair_comment([], base_commit, gateway.repository_name, already_correct=True)
-            result = gateway.sync_comment(issue, issue_body, REPAIR_COMMENT_MARKER)
-            if linked_pr is not None and not branch_state.has_human_commits:
-                result["closed_pr"] = gateway.close_pull_request(
-                    linked_pr.number,
-                    "经最新主分支自动化核对，本 issue 提及的问题已不存在，自动关闭此过时 PR。",
-                )
-                if branch_state.remote_head_sha:
-                    delete_remote_branch(
-                        REPO_ROOT, branch_state.pr_branch, branch_state.remote_head_sha, token=gateway.git_token
-                    )
-        else:
-            result = {"status": "skipped", "summary": "没有可执行的修复方案。"}
+    else:
+        result = {"status": "skipped", "summary": "没有可执行的修复方案。"}
 
-        if plan.unplanned:
-            result["unplanned"] = plan.unplanned
-        if plan.already_correct:
-            result["already_correct"] = plan.already_correct
-    except EXPECTED_WORKFLOW_ERRORS as error:
-        result = {"status": "failed", "summary": error_summary(error)}
-    if session.warnings:
-        result["warnings"] = session.warnings
+    if plan.unplanned:
+        result["unplanned"] = plan.unplanned
+    if plan.already_correct:
+        result["already_correct"] = plan.already_correct
     return result
 
 
 def triage_issue(
     gateway: GitHubGateway,
     number: int,
-    api_key: str,
     *,
-    plan_repair: bool = True,
+    plan_repair: bool,
+    trigger: Trigger | None,
 ) -> dict[str, Any]:
-    issue = gateway.get_issue(number)
-    report: dict[str, Any] = {"issue_number": number, "status": "skipped", "warnings": []}
+    issue = gateway.repository.get_issue(number)
+    report = {"issue_number": number, "status": "skipped", "warnings": []}
     if reason := skip_issue_reason(issue.raw_data):
         return dict(report, summary=reason)
-    require_api_key(api_key)
-
     linked_pr = gateway.find_open_issue_pr(number)
-    branch_state: BranchState | None = None
-    current_patch = ""
+    if trigger and trigger.pr_number and (not linked_pr or linked_pr.number != trigger.pr_number):
+        return dict(report, summary="触发事件不属于当前开放的修复 PR。")
+    if trigger and linked_pr and trigger.key in applied_events(linked_pr.body):
+        return dict(report, summary="该事件已应用到当前 PR，跳过重复提交。")
+    state = None
     if plan_repair:
-        branch_state = fetch_branch_state(
-            REPO_ROOT,
-            gateway.default_branch,
+        state = fetch_branch_state(
+            gateway.repository.default_branch,
             issue_branch_name(number),
             bot_names=gateway.bot_author_names(),
             token=gateway.git_token,
         )
-        if linked_pr is not None and branch_state.remote_head_sha:
-            current_patch = read_branch_patch(REPO_ROOT, branch_state.base_sha, branch_state.remote_head_sha)
+        if linked_pr and state.remote_head_sha != linked_pr.head.sha:
+            return dict(report, summary="PR 分支在读取期间已更新，跳过本次任务。")
+        if state.has_human_commits:
+            if linked_pr:
+                gateway.sync_comment(
+                    linked_pr.number, format_pr_feedback_comment(human_commits=True), PR_FEEDBACK_MARKER
+                )
+            return dict(report, status="skipped_human_commits", summary="分支包含人工提交，保留原方案。")
+        if (
+            linked_pr
+            and trigger
+            and trigger.kind == "pull_request_review"
+            and trigger.item.get("commit_id") != state.remote_head_sha
+        ):
+            return dict(report, summary="该 Review 不是针对当前 PR 版本提交的，已保留原方案。")
 
-    snapshot = fetch_issue_snapshot(issue, linked_pr=linked_pr, current_patch=current_patch)
-    cache = RepoQueryCache()
-    session = QuerySession(warnings=snapshot.warnings.copy(), cache=cache)
-    classification = run_classification(api_key, snapshot, session)
-    report.update(summary=classification.summary, warnings=session.warnings)
-    if not classification.applicable:
-        return report
+    with TemporaryDirectory() as temp:
+        try:
+            if state:
+                snapshots, diff = prepare_snapshots(state, Path(temp), linked=linked_pr is not None)
+                util.load_data(Path(temp))
+            else:
+                snapshots, diff = Snapshots(util.DATA_DIR), ""
+            snapshot = fetch_issue_snapshot(issue, linked_pr, trigger)
+            if snapshot.stale:
+                return dict(report, summary="触发内容已编辑、删除或解决，跳过过期事件。")
+            collect_images(snapshot)
+            log_progress(
+                f"已读取 {len(snapshot.feedback) + len(snapshot.timeline)} 条讨论和 {len(snapshot.images)} 张截图"
+            )
+            if state and snapshot.linked_pr:
+                snapshot.linked_pr.current_patch = diff
+                snapshot.linked_pr.effects = snapshots.compare("base", "pr").describe()
+                for entry in (*snapshot.feedback, *snapshot.timeline):
+                    if entry["kind"] == "行级批注":
+                        entry["location"] = locate_review_line(state, snapshots, entry)
 
-    report["skills"] = classification.skills
+            queries = QuerySession(snapshots)
+            classification = run_classification(snapshot, queries)
+            report.update(summary=classification.summary, warnings=snapshot.warnings)
+            if not classification.applicable:
+                return report
+            report["skills"] = classification.skills
+            if state and classification.skills:
+                plan = run_repair(snapshot, queries, classification, gateway.repository_name)
+                report["repair"] = _sync_repair_result(gateway, issue, snapshot, plan, linked_pr, state)
+                if report["repair"]["status"] == "kept":
+                    return dict(report, status="kept")
+        finally:
+            if state:
+                util.load_data()
+                reload_schools()
     report.update(
         gateway.apply_classification(
-            issue,
-            subjects=classification.subjects,
-            proposed_title=classification.title,
+            issue, subjects=classification.subjects, proposed_title=classification.title
         )
     )
-    if plan_repair and classification.skills:
-        assert branch_state is not None
-        report["repair"] = _sync_repair_result(
-            gateway,
-            issue,
-            api_key,
-            snapshot,
-            classification.skills,
-            cache=cache,
-            fallback_title=classification.title,
-            linked_pr=linked_pr,
-            branch_state=branch_state,
-        )
     return report
 
 
-def check_duplicate_issues(gateway: GitHubGateway, number: int, api_key: str) -> dict[str, Any]:
+def check_duplicate_issues(gateway: GitHubGateway, number: int) -> dict[str, Any]:
     report: dict[str, Any] = {"issue_number": number}
-    data = gateway.get_issue(number).raw_data
+    data = gateway.repository.get_issue(number).raw_data
     for _ in range(2):
         if reason := skip_issue_reason(data):
             return dict(report, status="skipped", summary=reason)
         issue = comparison_issue(data, MAX_ISSUE_BODY)
         candidates = select_candidates(gateway.iter_issues(), issue)
         log_progress(f"Issue #{number} 筛选出 {len(candidates)} 个候选")
-        if candidates:
-            require_api_key(api_key)
-        duplicates = run_duplicate_check(api_key, issue, candidates) if candidates else []
-        current_issue = gateway.get_issue(number)
+        duplicates = run_duplicate_check(issue, candidates) if candidates else []
+        current_issue = gateway.repository.get_issue(number)
         current = current_issue.raw_data
         if all(current.get(field) == data.get(field) for field in ("state", "title", "body")):
             comment = gateway.sync_comment(
-                current_issue, format_duplicates_comment(duplicates), DUPLICATES_COMMENT_MARKER, require_bot=True
+                current_issue,
+                format_duplicates_comment(duplicates),
+                DUPLICATES_COMMENT_MARKER,
+                require_bot=True,
             )
             return dict(report, status="checked", duplicate_numbers=duplicates, comment=comment)
         data = current
@@ -353,16 +318,7 @@ def check_duplicate_issues(gateway: GitHubGateway, number: int, api_key: str) ->
     return dict(report, status="skipped", summary="Issue 在检查期间发生变更，跳过本次评论写入。")
 
 
-def _build_gateway(repository_name: str) -> GitHubGateway:
-    return GitHubGateway(
-        repository_name,
-        require_github_token(),
-        bot_token=os.environ.get("OIERDB_BOT_TOKEN", ""),
-        bot_slug=os.environ.get("OIERDB_BOT_SLUG", ""),
-    )
-
-
-def build_parser() -> argparse.ArgumentParser:
+def main() -> int:
     parser = argparse.ArgumentParser(
         prog="issue_bot",
         description="OIerDb GitHub Issue 分类、自动修复建 PR 与查重机器人。",
@@ -377,38 +333,57 @@ def build_parser() -> argparse.ArgumentParser:
         help="GitHub 仓库 owner/repo",
     )
 
-    p_triage = sub.add_parser("triage", parents=[common], help="整理 Issue 标题与标签，并自动创建或更新修复 PR")
+    p_triage = sub.add_parser(
+        "triage", parents=[common], help="整理 Issue 标题与标签，并自动创建或更新修复 PR"
+    )
     p_triage.add_argument("--no-repair", action="store_true", help="仅执行分类，跳过修复与 PR 创建")
 
     sub.add_parser("duplicates", parents=[common], help="检查重复 Issue 并同步提示评论")
-    return parser
 
-
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = parser.parse_args()
     heading = "Issue triage & PR sync" if args.command == "triage" else "Issue duplicate check"
     formatter = _format_triage_markdown if args.command == "triage" else _format_duplicates_markdown
 
     try:
-        event = _load_github_event()
-        if args.command == "triage":
-            number, skip_reason = _resolve_triage_target(args.issue, os.environ.get("GITHUB_EVENT_NAME") or "", event)
-            if skip_reason is not None or number is None:
-                report = {"status": "skipped", "summary": skip_reason or "跳过本次事件。"}
-                _emit_summary(heading, report, formatter(report))
-                return 0
-        else:
-            number = _resolve_issue_number(args.issue, event)
-
-        api_key = os.environ.get("OPENROUTER_API_KEY", "")
-        log_progress(f"开始执行 {args.command}（issue #{number}）")
-        with _build_gateway(args.repo) as gateway:
+        number = args.issue
+        trigger = None
+        if number is None:
+            path = os.environ.get("GITHUB_EVENT_PATH")
+            event = json.loads(Path(path).read_text(encoding="utf-8")) if path else {}
+            issue = event.get("issue", {})
+            number = issue.get("number")
             if args.command == "triage":
-                report = triage_issue(gateway, number, api_key, plan_repair=not args.no_repair)
+                trigger = trigger_from_event(os.environ.get("GITHUB_EVENT_NAME", ""), event)
+            if trigger:
+                skip = None
+                if is_bot_actor(event["sender"]) or is_bot_actor(trigger.item.get("user")):
+                    skip = "跳过机器人事件。"
+                elif (
+                    trigger.kind == "pull_request_review"
+                    and trigger.item["state"].lower() == "approved"
+                    and not (trigger.item.get("body") or "").strip()
+                ):
+                    skip = "跳过无正文说明的 Approved Review。"
+                elif trigger.pr_number:
+                    pr = event.get("pull_request", issue)
+                    number = extract_linked_issue_number(pr.get("body"))
+                    if not number:
+                        skip = "跳过非机器人管理的 PR。"
+                if skip:
+                    report = {"status": "skipped", "summary": skip}
+                    _emit_summary(heading, report, formatter(report))
+                    return 0
+        if not number or number < 1:
+            raise IssueBotError("必须通过参数或 GITHUB_EVENT_PATH 提供正整数 issue 编号")
+
+        log_progress(f"开始执行 {args.command}（issue #{number}）")
+        with GitHubGateway(args.repo) as gateway:
+            if args.command == "triage":
+                report = triage_issue(gateway, number, plan_repair=not args.no_repair, trigger=trigger)
             else:
-                report = check_duplicate_issues(gateway, number, api_key)
+                report = check_duplicate_issues(gateway, number)
     except EXPECTED_WORKFLOW_ERRORS as error:
         report = {"status": "failed", "summary": error_summary(error)}
 
     _emit_summary(heading, report, formatter(report))
-    return 1 if report["status"] == "failed" or report.get("repair", {}).get("status") == "failed" else 0
+    return 1 if report["status"] == "failed" else 0
