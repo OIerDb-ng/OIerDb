@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Table, Button } from 'semantic-ui-react';
 import { Link } from 'react-router-dom';
-import { Header, Segment } from 'semantic-ui-react';
+import { Header, Segment, Message } from 'semantic-ui-react';
 import Pagination from '@/components/Pagination';
 import { Contest, OIer, School } from '@/libs/OIerDb';
 import usePartialSearchParams from '@/utils/usePartialSearchParams';
@@ -29,11 +29,22 @@ export default (db) => {
 }
       `.trim() + '\n';
 
+  const EXAMPLE_CODE = `/** @param {OIerDb} db */
+export default (db) =>
+  db.oiers.filter(oier =>
+    oier.records.some(r =>
+      r.contest.type === 'NOI' && r.contest.year === 2024 && r.level === '金牌'
+    )
+  );`.trim();
+
   const [filterCode, setFilterCode] = useState<string>(
     localStorage.getItem(STORAGE_KEY) || DEFAULT_EDITOR_CONTENT
   );
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [activeFilter, setActiveFilter] = useState<string>(filterCode);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [runId, setRunId] = useState(0);
 
   const [filteredData, setFilteredData] = useState<{
     type: string;
@@ -80,11 +91,66 @@ export default (db) => {
       }
     };
 
-    loadData();
-  }, [activeFilter]);
+    loadData().finally(() => setRunning(false));
+  }, [activeFilter, runId]);
+
+  const runFilter = () => {
+    setRunning(true);
+    setActiveFilter(filterCode);
+    setRunId(id => id + 1);
+  };
+
+  const handleEditorChange = (value: string) => {
+    setFilterCode(value || '');
+    setRuntimeError(null);
+  };
 
   return (
     <>
+      <Message info className={styles.help}>
+        <Message.Header>
+          <div className={styles.helpHeader}>
+            <span>使用说明</span>
+            <Button
+              type="button"
+              basic
+              compact
+              size="mini"
+              onClick={() => setHelpOpen(open => !open)}
+            >
+              {helpOpen ? '收起' : '展开'}
+            </Button>
+          </div>
+        </Message.Header>
+        {helpOpen && (
+          <>
+            <Message.List>
+              <Message.Item>
+                在编辑器中编写并默认导出一个函数，参数为数据库对象 <code>db</code>；点击「运行」后，返回值会显示在下方表格中。
+              </Message.Item>
+              <Message.Item>
+                函数需返回 <code>OIer</code>、<code>Contest</code> 或 <code>School</code> 的数组（或单个对象），
+                分别对应 <code>db.oiers</code>、<code>db.contests</code>、<code>db.schools</code>。
+              </Message.Item>
+              <Message.Item>
+                常用字段：选手有 <code>name</code>、<code>provinces</code>、<code>enroll_middle</code>、
+                <code>oierdb_score</code>、<code>ccf_level</code>、<code>records</code>；每条记录有
+                <code>contest.type</code>、<code>contest.year</code>、<code>level</code>、<code>score</code>、
+                <code>rank</code>、<code>school.name</code>。编辑器会自动补全这些类型。
+              </Message.Item>
+              <Message.Item>
+                代码仅保存在当前浏览器的本地存储中；清空编辑器后运行会返回全部选手，结果按每页 30 条分页展示。
+              </Message.Item>
+            </Message.List>
+            <p>示例：筛选在指定年份的 NOI 中获得金牌的选手：</p>
+            <pre className={styles.helpCode}>{EXAMPLE_CODE}</pre>
+            <p>
+              只需按「比赛类型 / 年份 / 奖项」组合条件时，也可以使用首页「高级搜索」中的「奖项筛选」，无需编写代码。
+            </p>
+          </>
+        )}
+      </Message>
+
       <Header
         className={styles.header}
         block
@@ -98,22 +164,32 @@ export default (db) => {
           storageKey={STORAGE_KEY}
           defaultValue={DEFAULT_EDITOR_CONTENT}
           jsExtraLib={jsExtraLib}
-          onChange={value => setFilterCode(value || '')}
+          onChange={handleEditorChange}
         />
 
         <Button
-          onClick={() => setActiveFilter(filterCode)}
+          onClick={runFilter}
+          loading={running}
+          disabled={running}
           style={{ marginTop: '10px', width: '100%' }}
         >
           运行
         </Button>
 
         {runtimeError && (
-          <div style={{ color: 'red', marginTop: '5px' }}>
-            运行时错误：{runtimeError}
-          </div>
+          <Message error style={{ marginTop: '10px' }}>
+            <Message.Header>运行失败</Message.Header>
+            <p>{runtimeError}</p>
+            <p>请检查代码后重新点击「运行」。</p>
+          </Message>
         )}
       </Segment>
+
+      {filteredData.result.length === 0 && (
+        <Message info style={{ marginTop: '10px' }}>
+          没有符合条件的结果，请调整代码后重新运行。
+        </Message>
+      )}
 
       {/* OIer List */}
       {filteredData.type === 'OIer' && (

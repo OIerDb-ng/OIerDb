@@ -1,4 +1,5 @@
 import React, { memo } from 'react';
+import { Link } from 'react-router-dom';
 import { Header, Segment } from 'semantic-ui-react';
 import styles from './FAQ.module.less';
 import { EmojiRenderer } from '@/components/EmojiRenderer';
@@ -37,7 +38,14 @@ const FAQ: React.FC = () => {
         </p>
         <h5>我能够做什么？</h5>
         <p>
-          你能够在这个网站上查询选手的获奖记录，目前可以通过姓名、姓名首字母缩写、省份、年级和学校来进行查询。
+          你能够在这个网站上查询选手的获奖记录，目前可以通过姓名、姓名首字母缩写、省份、年级、学校和奖项来进行查询。
+        </p>
+        <h5>如何按奖项筛选选手？</h5>
+        <p>
+          在首页「高级搜索」中打开「奖项筛选」，可以添加多组「比赛类型 + 年份 + 奖项」条件，并选择同时满足所有组（且）或满足任意一组（或）。
+        </p>
+        <p>
+          如需更复杂的筛选，可以使用「<Link to="/custom-search">自定义搜索</Link>」编写 JavaScript 代码，页面内附有使用说明与示例。
         </p>
         <p>
           欢迎加入 OIerDb 用户 QQ 群：

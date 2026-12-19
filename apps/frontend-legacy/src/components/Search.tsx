@@ -7,6 +7,9 @@ import {
   Checkbox,
   Form,
   Loader,
+  Button,
+  Dropdown,
+  Icon,
 } from 'semantic-ui-react';
 import { useLocalStorage } from 'usehooks-ts';
 
@@ -17,11 +20,50 @@ import {
   genders,
   searchableGenderKeys,
   provincesWithId,
+  contestTypes,
+  awardLevels,
 } from '@/libs/OIerDb';
 
 import styles from './Search.module.less';
 import CustomSearchIcon from './CustomSearchIcon';
 import SearchResult from '@/components/SearchResult';
+
+interface AwardGroup {
+  type: string;
+  year: string;
+  award: string;
+}
+
+const awardLogicOptions = [
+  { key: 'and', value: 'and', text: '且（同时满足所有组）' },
+  { key: 'or', value: 'or', text: '或（满足任意一组）' },
+];
+
+const contestTypeOptions = contestTypes.map(type => ({
+  key: type,
+  value: type,
+  text: type,
+}));
+
+const awardOptions = awardLevels.map(level => ({
+  key: level,
+  value: level,
+  text: level,
+}));
+
+const emptyAwardGroup = (): AwardGroup => ({ type: '', year: '', award: '' });
+
+const parseAwardGroups = (value: string): AwardGroup[] => {
+  if (!value) return [emptyAwardGroup()];
+  const groups = value.split(',').map((entry) => {
+    const [type = '', year = '', award = ''] = entry.split('|');
+    return { type, year, award };
+  });
+  return groups.length ? groups : [emptyAwardGroup()];
+};
+
+const serializeAwardGroups = (groups: AwardGroup[]) =>
+  groups.map(group => [group.type, group.year, group.award].join('|')).join(',');
 
 const Search: React.FC = () => {
   // Gender display
@@ -76,6 +118,59 @@ const Search: React.FC = () => {
   const setGender = (gender: number) =>
     setSearchParams({ gender: gender.toString() });
 
+  const awardGroupsParam = searchParams.get('awards') || '';
+  const awardGroups = useMemo(
+    () => parseAwardGroups(awardGroupsParam),
+    [awardGroupsParam]
+  );
+  const awardLogic: 'and' | 'or' = searchParams.get('awardLogic') === 'or'
+    ? 'or'
+    : 'and';
+
+  const setAwardGroups = (groups: AwardGroup[]) =>
+    setSearchParams({ awards: serializeAwardGroups(groups) });
+
+  const activeAwardGroups = useMemo(
+    () => awardGroups.filter(group => group.type || group.year || group.award),
+    [awardGroups]
+  );
+
+  const [awardPanelOpen, setAwardPanelOpen] = useState(
+    activeAwardGroups.length > 0
+  );
+
+  const contestYearOptions = useMemo(
+    () =>
+      [...new Set(OIerDb.contests.map(contest => contest.year))]
+        .sort((a, b) => b - a)
+        .map(year => ({
+          key: year,
+          value: year.toString(),
+          text: year.toString(),
+        })),
+    []
+  );
+
+  const updateAwardGroup = (
+    index: number,
+    field: keyof AwardGroup,
+    value: string
+  ) =>
+    setAwardGroups(
+      awardGroups.map((group, i) =>
+        i === index ? { ...group, [field]: value } : group
+      )
+    );
+
+  const addAwardGroup = () =>
+    setAwardGroups([...awardGroups, emptyAwardGroup()]);
+
+  const removeAwardGroup = (index: number) =>
+    setAwardGroups(awardGroups.filter((_, i) => i !== index));
+
+  const clearAwardFilters = () =>
+    setSearchParams({ awards: '', awardLogic: 'and' });
+
   const [isPending, startTransition] = useTransition();
   const [result, setResult] = useState<OIer[]>(null);
 
@@ -89,11 +184,13 @@ const Search: React.FC = () => {
         result = OIerDb.oiers.filter(
           oier => oier.lowered_name === input || oier.initials === input
         );
-      } else if (!input && !grade && !school) {
+      } else if (!input && !grade && !school && !activeAwardGroups.length) {
         result = [];
       } else {
         result = OIerDb.oiers.filter((oier) => {
-          let res = Boolean(input || province || grade || school || gender);
+          let res = Boolean(
+            input || province || grade || school || gender || activeAwardGroups.length
+          );
 
           if (input) {
             res &&= oier.lowered_name === input || oier.initials === input;
@@ -112,6 +209,18 @@ const Search: React.FC = () => {
           if (gender) {
             res &&= oier.gender == gender;
           }
+          if (activeAwardGroups.length) {
+            const matches = activeAwardGroups.map(group =>
+              oier.records.some(record =>
+                (!group.type || record.contest.type === group.type)
+                && (!group.year || record.contest.year === Number(group.year))
+                && (!group.award || record.level === group.award)
+              )
+            );
+            res &&= awardLogic === 'or'
+              ? matches.some(Boolean)
+              : matches.every(Boolean);
+          }
 
           return res;
         });
@@ -119,7 +228,7 @@ const Search: React.FC = () => {
 
       setResult(result);
     });
-  }, [input, province, grade, school, advanced, gender]);
+  }, [input, province, grade, school, advanced, gender, activeAwardGroups, awardLogic]);
 
   return (
     <>
@@ -219,6 +328,91 @@ const Search: React.FC = () => {
                   defaultValue={school}
                   onChange={(_, { value }) => setSchool(value)}
                 />
+                <div className={styles.awardFilter}>
+                  <Button
+                    type="button"
+                    basic
+                    fluid
+                    className={styles.awardFilterToggle}
+                    onClick={() => setAwardPanelOpen(open => !open)}
+                  >
+                    <Icon name={awardPanelOpen ? 'chevron up' : 'chevron down'} />
+                    奖项筛选
+                    {activeAwardGroups.length > 0 && (
+                      <span className={styles.awardFilterSummary}>
+                        （{activeAwardGroups.length} 组，{awardLogic === 'and' ? '且' : '或'}）
+                      </span>
+                    )}
+                  </Button>
+                  {awardPanelOpen && (
+                    <>
+                      <div className={styles.awardFilterHeader}>
+                        <label>组合方式</label>
+                        <Dropdown
+                          selection
+                          options={awardLogicOptions}
+                          value={awardLogic}
+                          onChange={(_, { value }) => setSearchParams({ awardLogic: value as 'and' | 'or' })}
+                        />
+                        <Button
+                          type="button"
+                          basic
+                          compact
+                          size="mini"
+                          disabled={!activeAwardGroups.length}
+                          onClick={clearAwardFilters}
+                        >
+                          <Icon name="erase" /> 清空
+                        </Button>
+                      </div>
+                      {awardGroups.map((group, index) => (
+                        <div className={styles.awardGroupRow} key={index}>
+                          <Dropdown
+                            className={styles.awardSelect}
+                            placeholder="比赛类型"
+                            search
+                            selection
+                            clearable
+                            options={contestTypeOptions}
+                            value={group.type || null}
+                            onChange={(_, { value }) => updateAwardGroup(index, 'type', (value as string) || '')}
+                          />
+                          <Dropdown
+                            className={styles.awardSelect}
+                            placeholder="年份"
+                            search
+                            selection
+                            clearable
+                            options={contestYearOptions}
+                            value={group.year || null}
+                            onChange={(_, { value }) => updateAwardGroup(index, 'year', (value as string) || '')}
+                          />
+                          <Dropdown
+                            className={styles.awardSelect}
+                            placeholder="奖项"
+                            search
+                            selection
+                            clearable
+                            options={awardOptions}
+                            value={group.award || null}
+                            onChange={(_, { value }) => updateAwardGroup(index, 'award', (value as string) || '')}
+                          />
+                          <Button
+                            type="button"
+                            icon="trash"
+                            basic
+                            negative
+                            disabled={awardGroups.length === 1}
+                            onClick={() => removeAwardGroup(index)}
+                          />
+                        </div>
+                      ))}
+                      <Button type="button" basic onClick={addAwardGroup}>
+                        <Icon name="plus" /> 添加一组
+                      </Button>
+                    </>
+                  )}
+                </div>
               </Form>
             )}
         {isPending
@@ -232,6 +426,7 @@ const Search: React.FC = () => {
             : (
                 <>
                   {input || province || grade || school || gender
+                    || activeAwardGroups.length
                     ? (
                         <div style={{ paddingTop: '1rem' }}>
                           {gender || province
