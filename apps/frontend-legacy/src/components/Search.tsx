@@ -51,6 +51,20 @@ const awardOptions = awardLevels.map(level => ({
   text: level,
 }));
 
+const emptyAwardGroup = (): AwardGroup => ({ type: '', year: '', award: '' });
+
+const parseAwardGroups = (value: string): AwardGroup[] => {
+  if (!value) return [emptyAwardGroup()];
+  const groups = value.split(',').map((entry) => {
+    const [type = '', year = '', award = ''] = entry.split('|');
+    return { type, year, award };
+  });
+  return groups.length ? groups : [emptyAwardGroup()];
+};
+
+const serializeAwardGroups = (groups: AwardGroup[]) =>
+  groups.map(group => [group.type, group.year, group.award].join('|')).join(',');
+
 const Search: React.FC = () => {
   // Gender display
   const [displayGender] = useLocalStorage('display_gender', false);
@@ -104,14 +118,25 @@ const Search: React.FC = () => {
   const setGender = (gender: number) =>
     setSearchParams({ gender: gender.toString() });
 
-  const [awardGroups, setAwardGroups] = useState<AwardGroup[]>([
-    { type: '', year: '', award: '' },
-  ]);
-  const [awardLogic, setAwardLogic] = useState<'and' | 'or'>('and');
+  const awardGroupsParam = searchParams.get('awards') || '';
+  const awardGroups = useMemo(
+    () => parseAwardGroups(awardGroupsParam),
+    [awardGroupsParam]
+  );
+  const awardLogic: 'and' | 'or' = searchParams.get('awardLogic') === 'or'
+    ? 'or'
+    : 'and';
+
+  const setAwardGroups = (groups: AwardGroup[]) =>
+    setSearchParams({ awards: serializeAwardGroups(groups) });
 
   const activeAwardGroups = useMemo(
     () => awardGroups.filter(group => group.type || group.year || group.award),
     [awardGroups]
+  );
+
+  const [awardPanelOpen, setAwardPanelOpen] = useState(
+    activeAwardGroups.length > 0
   );
 
   const contestYearOptions = useMemo(
@@ -130,19 +155,21 @@ const Search: React.FC = () => {
     index: number,
     field: keyof AwardGroup,
     value: string
-  ) => {
-    setAwardGroups(groups =>
-      groups.map((group, i) =>
+  ) =>
+    setAwardGroups(
+      awardGroups.map((group, i) =>
         i === index ? { ...group, [field]: value } : group
       )
     );
-  };
 
   const addAwardGroup = () =>
-    setAwardGroups(groups => [...groups, { type: '', year: '', award: '' }]);
+    setAwardGroups([...awardGroups, emptyAwardGroup()]);
 
   const removeAwardGroup = (index: number) =>
-    setAwardGroups(groups => groups.filter((_, i) => i !== index));
+    setAwardGroups(awardGroups.filter((_, i) => i !== index));
+
+  const clearAwardFilters = () =>
+    setSearchParams({ awards: '', awardLogic: 'and' });
 
   const [isPending, startTransition] = useTransition();
   const [result, setResult] = useState<OIer[]>(null);
@@ -302,60 +329,89 @@ const Search: React.FC = () => {
                   onChange={(_, { value }) => setSchool(value)}
                 />
                 <div className={styles.awardFilter}>
-                  <div className={styles.awardFilterHeader}>
-                    <label>奖项筛选</label>
-                    <Dropdown
-                      selection
-                      options={awardLogicOptions}
-                      value={awardLogic}
-                      onChange={(_, { value }) => setAwardLogic(value as 'and' | 'or')}
-                    />
-                  </div>
-                  {awardGroups.map((group, index) => (
-                    <div className={styles.awardGroupRow} key={index}>
-                      <Dropdown
-                        className={styles.awardSelect}
-                        placeholder="比赛类型"
-                        search
-                        selection
-                        clearable
-                        options={contestTypeOptions}
-                        value={group.type || null}
-                        onChange={(_, { value }) => updateAwardGroup(index, 'type', (value as string) || '')}
-                      />
-                      <Dropdown
-                        className={styles.awardSelect}
-                        placeholder="年份"
-                        search
-                        selection
-                        clearable
-                        options={contestYearOptions}
-                        value={group.year || null}
-                        onChange={(_, { value }) => updateAwardGroup(index, 'year', (value as string) || '')}
-                      />
-                      <Dropdown
-                        className={styles.awardSelect}
-                        placeholder="奖项"
-                        search
-                        selection
-                        clearable
-                        options={awardOptions}
-                        value={group.award || null}
-                        onChange={(_, { value }) => updateAwardGroup(index, 'award', (value as string) || '')}
-                      />
-                      <Button
-                        type="button"
-                        icon="trash"
-                        basic
-                        negative
-                        disabled={awardGroups.length === 1}
-                        onClick={() => removeAwardGroup(index)}
-                      />
-                    </div>
-                  ))}
-                  <Button type="button" basic onClick={addAwardGroup}>
-                    <Icon name="plus" /> 添加一组
+                  <Button
+                    type="button"
+                    basic
+                    fluid
+                    className={styles.awardFilterToggle}
+                    onClick={() => setAwardPanelOpen(open => !open)}
+                  >
+                    <Icon name={awardPanelOpen ? 'chevron up' : 'chevron down'} />
+                    奖项筛选
+                    {activeAwardGroups.length > 0 && (
+                      <span className={styles.awardFilterSummary}>
+                        （{activeAwardGroups.length} 组，{awardLogic === 'and' ? '且' : '或'}）
+                      </span>
+                    )}
                   </Button>
+                  {awardPanelOpen && (
+                    <>
+                      <div className={styles.awardFilterHeader}>
+                        <label>组合方式</label>
+                        <Dropdown
+                          selection
+                          options={awardLogicOptions}
+                          value={awardLogic}
+                          onChange={(_, { value }) => setSearchParams({ awardLogic: value as 'and' | 'or' })}
+                        />
+                        <Button
+                          type="button"
+                          basic
+                          compact
+                          size="mini"
+                          disabled={!activeAwardGroups.length}
+                          onClick={clearAwardFilters}
+                        >
+                          <Icon name="erase" /> 清空
+                        </Button>
+                      </div>
+                      {awardGroups.map((group, index) => (
+                        <div className={styles.awardGroupRow} key={index}>
+                          <Dropdown
+                            className={styles.awardSelect}
+                            placeholder="比赛类型"
+                            search
+                            selection
+                            clearable
+                            options={contestTypeOptions}
+                            value={group.type || null}
+                            onChange={(_, { value }) => updateAwardGroup(index, 'type', (value as string) || '')}
+                          />
+                          <Dropdown
+                            className={styles.awardSelect}
+                            placeholder="年份"
+                            search
+                            selection
+                            clearable
+                            options={contestYearOptions}
+                            value={group.year || null}
+                            onChange={(_, { value }) => updateAwardGroup(index, 'year', (value as string) || '')}
+                          />
+                          <Dropdown
+                            className={styles.awardSelect}
+                            placeholder="奖项"
+                            search
+                            selection
+                            clearable
+                            options={awardOptions}
+                            value={group.award || null}
+                            onChange={(_, { value }) => updateAwardGroup(index, 'award', (value as string) || '')}
+                          />
+                          <Button
+                            type="button"
+                            icon="trash"
+                            basic
+                            negative
+                            disabled={awardGroups.length === 1}
+                            onClick={() => removeAwardGroup(index)}
+                          />
+                        </div>
+                      ))}
+                      <Button type="button" basic onClick={addAwardGroup}>
+                        <Icon name="plus" /> 添加一组
+                      </Button>
+                    </>
+                  )}
                 </div>
               </Form>
             )}
