@@ -19,6 +19,10 @@ class IssueBotError(RuntimeError):
     """Issue 自动化流程中可预期的业务或外部服务错误。"""
 
 
+class ToolInputError(ValueError):
+    """可反馈给 Agent 以便修正参数的工具调用错误。"""
+
+
 class IssueSummary(TypedDict):
     number: int
     title: str

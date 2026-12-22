@@ -1,11 +1,14 @@
+import re
 import threading
 from dataclasses import dataclass, field
-from functools import wraps
+from functools import partial, wraps
 from typing import Annotated, Literal
 
 from agents import RunContextWrapper, function_tool
-from pydantic import Field
+from agents.exceptions import ModelBehaviorError
+from pydantic import Field, NonNegativeInt, PositiveInt
 
+from issue_bot.models import ToolInputError
 from issue_bot.snapshots import VERSIONS, Snapshots, Version
 from loader import iter_data_lines, parse_raw_line, reload_schools
 from query import lookup_oiers, lookup_schools, search_schools as search_school_names
@@ -13,7 +16,6 @@ from tools.school_check import collect_groups
 
 _REPOSITORY_LOCK = threading.Lock()
 RecordLimit = Annotated[int, Field(ge=0, le=200)]
-Offset = Annotated[int, Field(ge=0)]
 
 
 @dataclass
@@ -33,14 +35,26 @@ class QuerySession:
         return f"## {VERSIONS[version]} · 学校核对 · {status}\n\n{details}"
 
 
-def repo_tool(func):
+def _tool_error(_ctx, error: Exception) -> str:
+    if isinstance(error, ToolInputError):
+        detail = re.sub(r"\x1b\[[0-9;]*m", "", str(error))
+        return f"调用未成功，请核对参数后重试。{detail[:500]}"
+    if isinstance(error, ModelBehaviorError):
+        return "工具参数格式不正确，请按工具定义检查 JSON、必填字段、类型和取值范围后重试。"
+    raise error
+
+
+def repo_tool(func=None, *, is_enabled=True):
+    if func is None:
+        return partial(repo_tool, is_enabled=is_enabled)
+
     @wraps(func)
     def run(*args, **kwargs):
         # 学校注册表由生成器全局共享。
         with _REPOSITORY_LOCK:
             return func(*args, **kwargs)
 
-    return function_tool(run, failure_error_function=None)
+    return function_tool(run, failure_error_function=_tool_error, is_enabled=is_enabled)
 
 
 def _page(total, offset, limit):
@@ -123,9 +137,9 @@ def _oiers(session, version, offset, limit, **args):
 @repo_tool
 def get_oier(
     ctx: RunContextWrapper[QuerySession],
-    uid: int,
+    uid: PositiveInt,
     version: Version = "base",
-    offset: Offset = 0,
+    offset: NonNegativeInt = 0,
     limit: RecordLimit = 100,
 ) -> str:
     """按 UID 查询选手及参赛记录。limit 为 0 时仅返回摘要。"""
@@ -137,7 +151,7 @@ def find_oiers(
     ctx: RunContextWrapper[QuerySession],
     name: str,
     version: Version = "base",
-    offset: Offset = 0,
+    offset: NonNegativeInt = 0,
     limit: RecordLimit = 100,
 ) -> str:
     """按完整姓名查询全部同名分组。offset 和 limit 分别作用于每组的获奖记录。"""
@@ -147,9 +161,9 @@ def find_oiers(
 @repo_tool
 def get_school(
     ctx: RunContextWrapper[QuerySession],
-    school_id: int,
+    school_id: NonNegativeInt,
     version: Version = "base",
-    offset: Offset = 0,
+    offset: NonNegativeInt = 0,
     limit: RecordLimit = 20,
 ) -> str:
     """按学校 ID 查询正式名、别名和关联获奖记录。limit 为 0 时仅返回摘要。"""
@@ -179,10 +193,12 @@ def search_schools(
     keyword: str,
     province: str | None = None,
     version: Version = "base",
-    offset: Offset = 0,
+    offset: NonNegativeInt = 0,
     limit: Annotated[int, Field(ge=1, le=100)] = 20,
 ) -> str:
     """按校名或别名片段搜索学校 ID，可限定省份。"""
+    if not keyword.strip():
+        raise ToolInputError("请输入非空的学校名称片段")
     data = ctx.context.lookup(
         version, search_school_names, keyword=keyword, province=province, offset=offset, limit=limit
     )
@@ -197,7 +213,7 @@ def search_schools(
 def get_data_lines(
     ctx: RunContextWrapper[QuerySession],
     file: Literal["raw", "school"],
-    lines: Annotated[list[Annotated[int, Field(gt=0)]], Field(min_length=1, max_length=50)],
+    lines: Annotated[list[PositiveInt], Field(min_length=1, max_length=50)],
     version: Version = "base",
 ) -> str:
     """按指定版本物理行号核对 data/raw.txt 或 data/school.txt 原文及当前归属。"""
@@ -226,9 +242,11 @@ def get_data_lines(
     )
 
 
-@repo_tool
+@repo_tool(is_enabled=lambda ctx, agent: len(ctx.context.snapshots.versions) >= 2)
 def compare_effects(ctx: RunContextWrapper[QuerySession], before: Version, after: Version) -> str:
     """比较不同版本的学校信息、奖项归属、选手分组和标识符策略。"""
+    if before == after:
+        raise ToolInputError("请选择两个不同的可用版本进行比较")
     effects = ctx.context.snapshots.compare(before, after)
     return f"## {VERSIONS[before]} → {VERSIONS[after]}\n\n{effects.describe()}"
 
@@ -242,7 +260,7 @@ def check_school_groups(
     names = [name for group in expected_groups for name in group]
     matches = {name: set() for name in names}
     if len(matches) < 2 or len(matches) != len(names) or not all(expected_groups):
-        raise ValueError("请提供至少两个已定位的校名，每个名称只填写一次")
+        raise ToolInputError("请提供至少两个已定位的校名，每个名称只填写一次")
 
     for _, _, _, school in reload_schools(school_file):
         for name in matches.keys() & {school.name, *school.aliases}:
@@ -259,7 +277,7 @@ def check_school_groups(
 @repo_tool
 def check_school_fields(
     ctx: RunContextWrapper[QuerySession],
-    school_id: int,
+    school_id: NonNegativeInt,
     version: Version = "base",
     name: str | None = None,
     province: str | None = None,
@@ -291,7 +309,7 @@ def check_school_fields(
         if expected or (label == "全部别名" and expected is not None):
             checks.append((label, "、".join(sorted(aliases)), "、".join(expected), ok))
     if not checks:
-        raise ValueError("请指定要核对的字段")
+        raise ToolInputError("请指定要核对的字段")
     table = _table(
         ["字段", "当前值", "期望值", "结果"],
         [(label, actual, expected, "符合" if ok else "不符") for label, actual, expected, ok in checks],

@@ -142,6 +142,10 @@ class SchoolSimulation:
     source_errors: list[str]
 
 
+class InvalidSchoolTable(ValueError):
+    """候选学校表未通过校验，原始数据的读取错误仍单独抛出。"""
+
+
 def simulate_school_table(
     candidate_lines, *, raw_file=DEFAULT_RAW_FILE, school_file=DEFAULT_SCHOOL_FILE, label="<candidate>"
 ) -> SchoolSimulation:
@@ -151,38 +155,39 @@ def simulate_school_table(
     for _, _, parsed in parsed_records(raw_file):
         original[(parsed.province, parsed.school_name)] = signature(parsed.school)
 
-    after = reload_schools(lines=candidate_lines, label=label)
-    errors = table_errors(after) + layout_errors(before, after)
-    if errors:
-        load_table(school_file)
-        raise ValueError("候选学校表校验失败：" + "；".join(errors))
-
     transitions = Counter()
     affected_names = set()
     examples = []
-    for phys, text, parsed in parsed_records(raw_file):
-        previous = original[(parsed.province, parsed.school_name)]
-        current = signature(parsed.school)
-        if previous == current:
-            continue
-        transitions[(previous, current)] += 1
-        affected_names.add(parsed.name)
-        if len(examples) < 20:
-            examples.append((phys, previous[0], current[0], text))
+    try:
+        after = reload_schools(lines=candidate_lines, label=label)
+        errors = table_errors(after) + layout_errors(before, after)
+        if errors:
+            raise ValueError("候选学校表校验失败：" + "；".join(errors))
+        for phys, text, parsed in parsed_records(raw_file):
+            previous = original[(parsed.province, parsed.school_name)]
+            current = signature(parsed.school)
+            if previous == current:
+                continue
+            transitions[(previous, current)] += 1
+            affected_names.add(parsed.name)
+            if len(examples) < 20:
+                examples.append((phys, previous[0], current[0], text))
+        if affected_names:
+            after_groups = collect_groups(affected_names, raw_file)
+    except ValueError as error:
+        raise InvalidSchoolTable(str(error)) from error
+    finally:
+        load_table(school_file)
 
     changed_rows = sum(old[2] != new[2] for old, new in zip(before, after)) + abs(len(after) - len(before))
     group_changes = []
     if affected_names:
-        after_groups = collect_groups(affected_names, raw_file)
-        load_table(school_file)
         before_groups = collect_groups(affected_names, raw_file)
         group_changes = [
             (name, before_groups[name], after_groups[name])
             for name in sorted(affected_names)
             if before_groups[name] != after_groups[name]
         ]
-    else:
-        load_table(school_file)
 
     return SchoolSimulation(
         changed_rows=changed_rows,

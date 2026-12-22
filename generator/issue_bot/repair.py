@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, TypedDict
 
 from agents import RunContextWrapper
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from issue_bot.classify import ClassificationResult
 from issue_bot.context import current_material, render_issue, render_review
@@ -19,6 +19,7 @@ from issue_bot.models import (
     RawIdentifierEdit,
     RepairSkill,
     SchoolRowEdit,
+    ToolInputError,
 )
 from issue_bot.patcher import _apply_raw_edits, _apply_school_edits, materialize_patch
 from issue_bot.runtime import run_agent
@@ -39,7 +40,6 @@ ISSUE_PR_MARKER_TEMPLATE = "<!-- oierdb-issue-pr: #{number} -->"
 NO_ISSUE_MESSAGE = "经初步自动化分析发现目前 issue 中提到的问题在检查时已不存在，请检查问题描述是否正确"
 MARKDOWN_ENTITIES = str.maketrans({char: f"&#{ord(char)};" for char in "\\`*_{}[]<>&~|!#"})
 
-PositiveInt = Annotated[int, Field(gt=0)]
 SchoolRow = Annotated[str, Field(min_length=2, max_length=2000, pattern=r"^[^\r\n\x00]+$")]
 
 
@@ -118,7 +118,6 @@ class RepairSession(QuerySession):
 
     def record(self, record: SimulationRecord, details: list[str]) -> str:
         number = len(self.simulations) + 1
-        self.simulations[number] = record
         base = self.snapshots.files("base")
         changes = {}
         source = "主分支"
@@ -132,6 +131,7 @@ class RepairSession(QuerySession):
             lines = base.raw.read_text(encoding="utf-8").splitlines(keepends=True)
             changes["data/raw.txt"] = "".join(_apply_raw_edits(lines, record.raw_edits)).encode()
         self.snapshots.candidate(changes, f"simulation-{number}")
+        self.simulations[number] = record
         status = "校验通过" if record.comparison else "已符合期望"
         parts = [f"## {record.tool} · {source} · {status}", f"当前候选 simulation_id={number}"]
         if record.comparison:
@@ -239,20 +239,25 @@ def simulate_oier_groups(
     if school_simulation_id:
         school = session.simulations.get(school_simulation_id)
         if not school or not school.school_edits:
-            raise ValueError(f"学校模拟 {school_simulation_id} 不存在或未生成候选学校表")
+            raise ToolInputError(f"学校模拟 {school_simulation_id} 不存在或未生成候选学校表")
         reload_schools(lines=school.candidate_school_lines, label="candidate/school.txt")
     else:
         reload_schools(base.school)
 
     records, malformed = oier_check.load_name(name, base.raw)
-    if not records or malformed:
-        raise ValueError("没有可模拟的同名记录，或该姓名存在格式错误")
+    if malformed:
+        raise ValueError("该姓名存在格式错误的记录")
+    if not records:
+        raise ToolInputError("没有可模拟的同名记录，请核对完整姓名")
     lines = [line for group in expected_groups for line in group]
     if not all(expected_groups) or sorted(lines) != sorted(row.phys_line for row in records):
-        raise ValueError("期望分组必须恰好包含该姓名的全部物理行，每行只出现一次")
+        raise ToolInputError("期望分组必须恰好包含该姓名的全部物理行，每行只出现一次")
 
     expected = tuple(map(frozenset, expected_groups))
-    plan = oier_check.plan_oier_groups(records, expected, split_line=split_line)
+    try:
+        plan = oier_check.plan_oier_groups(records, expected, split_line=split_line)
+    except ValueError as error:
+        raise ToolInputError(str(error)) from error
     current = [[row.phys_line for row in group] for group in plan.current_groups]
     details = [
         "模拟前分组　" + format_groups(current),
@@ -330,8 +335,14 @@ def simulate_school_changes(
     school_edits.extend(
         SchoolRowEdit(i, None, row.strip()) for i, row in enumerate(append_rows, len(source) + 1)
     )
-    rows = _apply_school_edits(source, school_edits)
-    sim = school_check.simulate_school_table(rows, raw_file=base.raw, school_file=base.school)
+    try:
+        rows = _apply_school_edits(source, school_edits)
+    except ValueError as error:
+        raise ToolInputError(str(error)) from error
+    try:
+        sim = school_check.simulate_school_table(rows, raw_file=base.raw, school_file=base.school)
+    except school_check.InvalidSchoolTable as error:
+        raise ToolInputError(str(error).replace(str(base.raw), "raw.txt")) from error
     targets = []
     primary = [e for e in school_edits if e.before not in (None, ",,") and e.after != ",,"]
     for edit in primary or [e for e in school_edits if e.after != ",,"]:

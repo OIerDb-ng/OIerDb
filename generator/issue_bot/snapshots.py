@@ -4,6 +4,7 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Literal
 
+from issue_bot.models import ToolInputError
 from loader import reload_schools
 from school import School
 from tools.school_check import collect_groups
@@ -154,7 +155,8 @@ class Snapshots:
 
     def files(self, version: Version) -> Files:
         if version not in self.versions:
-            raise ValueError(f"{VERSIONS[version]}数据不可用，不能代用其他版本")
+            available = "、".join(self.versions)
+            raise ToolInputError(f"{version}（{VERSIONS[version]}）不可用。当前可用版本为 {available}，不能代用其他版本")
         return self.versions[version]
 
     def compare(self, before: Version, after: Version) -> Effects:

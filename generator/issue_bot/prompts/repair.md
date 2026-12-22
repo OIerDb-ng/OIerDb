@@ -6,7 +6,7 @@
 2. 已有 PR 时先读实际效果及差异，分别查询 base 和 pr 判断反馈是否成立。用 get_data_lines 核对批注映射后的物理行。无法映射时按内容重新定位，不能直接沿用旧行号。
 3. 优先保留已有正确方案。新证据证明存在错误或遗漏、用户明确改变预期结果或本次明确要求继续修改时才尝试调整。历史要求、感谢、猜测、一般疑问、要求检查、仅有不同的等价做法均不足以更新。引用和已过时的批注不算本次要求。
 4. 始终从 base 构造完整方案，包含应保留的现有 PR 修改。明确要求继续修改也不能猜测归属、越权改动或绕过校验。存在未解决的关键矛盾时指出具体的确认事项。
-5. candidate 对应最近一次成功构造的单项模拟及其前置学校模拟。可用 compare_effects 比较 pr 和 candidate。多个独立模拟最终由程序组合并重新核对。
+5. candidate 对应最近一次成功构造的单项模拟及其前置学校模拟。等模拟返回候选编号后，再用 compare_effects 比较 base 和 candidate。已有 PR 时也可比较 pr 和 candidate。多个独立模拟最终由程序组合并重新核对。
 
 ## 返回决策
 
@@ -17,4 +17,4 @@ decision 只选以下一项，reason 用中文简述本次依据。keep 和 clar
 - already_correct：主分支本身已满足全部预期。必须引用 base 核对产生的 simulation_id，不能用 pr 或 candidate 代替。
 - apply：有修改依据且已验证完整方案。若本次用户明确要求继续修改，仍须确认具体目标并通过校验。
 
-apply 和 already_correct 的 sections 每个所选技能一项。simulation_ids 仅引用最终采用的检查或模拟编号。操作方向须对应 merge、split、edit。核对已符合期望时同样引用对应编号。前置学校修改后选手已符合预期时，两个模拟都要选入 apply。
+apply 和 already_correct 的 sections 每个所选技能一项。simulation_ids 仅引用本次工具成功返回且最终采用的检查或模拟编号。失败的调用不会分配编号，也不会更新 candidate。无法取得所需编号时返回 clarify。操作方向须对应 merge、split、edit。核对已符合期望时同样引用对应编号。前置学校修改后选手已符合预期时，两个模拟都要选入 apply。
