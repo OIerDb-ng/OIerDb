@@ -254,7 +254,7 @@ def load_data(data_dir=DATA_DIR):
 
         if type not in scoring:
             print(
-                "\x1b[01;33mwarning: \x1b[0m未知的比赛类型：\x1b[32m'{type}'\x1b[0m (from \x1b[32m{name}\x1b[0m)，不计算贡献",
+                f"\x1b[01;33mwarning: \x1b[0m未知的比赛类型：\x1b[32m'{type}'\x1b[0m (from \x1b[32m{name}\x1b[0m)，不计算贡献",
                 file=stderr,
             )
         return D(scoring.get(type, "0"))
